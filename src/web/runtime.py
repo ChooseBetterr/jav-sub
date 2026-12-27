@@ -16,11 +16,12 @@ from core.errors import AppError, OutputConflictError
 
 logger = logging.getLogger(__name__)
 from core.events import AppEvent, EventBus
-from core.gpu import GpuCoordinator, probe_nvidia_gpus
+from core.gpu import GpuCoordinator, probe_gpus, resolve_gpu_backend_preference
 from core.hub import (
     PINNED_LLAMACPP_VERSION,
     check_gguf_ready,
     check_llama_runtime_ready,
+    select_runtime_spec,
     start_llama_runtime_prefetch,
 )
 from core.media import SUBTITLE_EXTENSIONS
@@ -1005,7 +1006,9 @@ class WebRuntime:
         snap = self.settings.current()
         use_local_llm = snap.translation_backend == "llamacpp"
 
-        rt_ready, _ = check_llama_runtime_ready(self.paths, snap)
+        pref = resolve_gpu_backend_preference(snap)
+        spec, probed_gpus = select_runtime_spec(snap, self.paths, probe_hardware=include_cuda_probe)
+        rt_ready, _ = check_llama_runtime_ready(self.paths, snap, backend=spec.backend)
         model_update_state = self.model_updater.status(refresh=True)
         asr_ready = bool(model_update_state.get("ready"))
         llm_ready, _ = check_gguf_ready(
@@ -1015,11 +1018,12 @@ class WebRuntime:
             (snap.raw("LLAMACPP_GGUF_PATH"),),
         )
 
+        rt_label = f"{spec.display_name} 推理运行库 (llama.cpp {PINNED_LLAMACPP_VERSION})"
         items: list[dict[str, Any]] = [
             {
                 "id": "llama_cpp_runtime",
-                "label": f"CUDA 推理运行库 (llama.cpp {PINNED_LLAMACPP_VERSION})",
-                "size_hint": "~650 MB",
+                "label": rt_label,
+                "size_hint": spec.size_hint,
                 "ready": rt_ready,
             },
             {
@@ -1039,15 +1043,27 @@ class WebRuntime:
                 }
             )
 
-        cuda_info: dict[str, Any] = {"checked": False, "ok": True, "warning": ""}
+        cuda_info: dict[str, Any] = {
+            "checked": False,
+            "ok": True,
+            "backend": spec.backend,
+            "warning": "",
+        }
         if include_cuda_probe:
-            gpus = probe_nvidia_gpus()
+            gpus = probed_gpus if probed_gpus else probe_gpus(snap)
             min_asr = int(snap.get("ASR_MIN_PHYSICAL_VRAM_MB", 4096))
             if not gpus:
+                if pref == "cuda":
+                    warn_msg = "未检测到 NVIDIA CUDA 显卡（程序不支持 CPU 回退），请检查驱动。"
+                elif pref == "vulkan":
+                    warn_msg = "未检测到可用的 AMD Vulkan 独立显卡（程序不支持 CPU 回退），请检查驱动。"
+                else:
+                    warn_msg = "未检测到 NVIDIA (CUDA) 或 AMD (Vulkan) 独立显卡（程序不支持 CPU 回退），请检查显卡与驱动。"
                 cuda_info = {
                     "checked": True,
                     "ok": False,
-                    "warning": "未检测到 NVIDIA CUDA 显卡（程序不支持 CPU 回退），请检查驱动。",
+                    "backend": spec.backend,
+                    "warning": warn_msg,
                 }
             else:
                 g0 = gpus[0]
@@ -1055,14 +1071,16 @@ class WebRuntime:
                     cuda_info = {
                         "checked": True,
                         "ok": False,
+                        "backend": g0.backend,
                         "device": g0.name,
                         "total_mb": g0.total_mb,
                         "warning": f"显卡 {g0.name} ({g0.total_mb} MB) 低于语音识别最低要求 ({min_asr} MB)。",
                     }
-                elif use_local_llm and g0.total_mb < 7800:
+                elif use_local_llm and g0.total_mb < 7500:
                     cuda_info = {
                         "checked": True,
                         "ok": True,
+                        "backend": g0.backend,
                         "device": g0.name,
                         "total_mb": g0.total_mb,
                         "warning": f"当前显卡 {g0.name} ({g0.total_mb} MB) 小于 8 GB，本地 7B 翻译可能显存不足，建议改用 API 翻译或仅日文模式。",
@@ -1071,6 +1089,7 @@ class WebRuntime:
                     cuda_info = {
                         "checked": True,
                         "ok": True,
+                        "backend": g0.backend,
                         "device": g0.name,
                         "total_mb": g0.total_mb,
                         "warning": "",

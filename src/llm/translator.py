@@ -157,6 +157,7 @@ class SubtitleTranslator:
         max_workers_override: int | None = None,
         cancel_event: threading.Event | None = None,
         on_stage: Callable[[str, int, int], None] | None = None,
+        on_status: Callable[[str], None] | None = None,
     ) -> list[str]:
         total = len(cues)
         if total == 0:
@@ -215,7 +216,9 @@ class SubtitleTranslator:
             ):
                 try:
                     endpoint = self.local_server.ensure_running(
-                        snapshot, cancel_event=cancel_event
+                        snapshot,
+                        cancel_event=cancel_event,
+                        on_status=on_status,
                     )
                     actual_model_id = _cache_model_identity(
                         self.paths, backend, snapshot, resolved_model_path=endpoint.model_path

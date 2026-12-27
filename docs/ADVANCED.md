@@ -16,7 +16,7 @@
 .\jav-sub-cli.cmd --doctor
 ```
 
-自检会检查程序文件、FFmpeg、NVIDIA CUDA 显卡、推理运行库与 Python 依赖，缺少依赖时自动补装。若提示程序文件不完整，按 [升级与模型更新](../README.md#升级与模型更新) 将同版本压缩包重新覆盖一次即可。
+自检会检查程序文件、FFmpeg、可用独立显卡（NVIDIA CUDA / AMD Vulkan）、推理运行库与 Python 依赖，缺少依赖时自动补装。若提示程序文件不完整，按 [升级与模型更新](../README.md#升级与模型更新) 将同版本压缩包重新覆盖一次即可。
 
 启动器常用参数：
 
@@ -31,7 +31,7 @@
 | `--reinstall` | 重新安装 `.venv` 运行环境 |
 | `--install-only` | 仅执行安装、自检或升级，不打开主窗口 |
 
-发布包本身约 100 MB（内置 FFmpeg / FFprobe），装齐 Python 环境、CUDA 运行库与默认模型后共占约 10 GB，请预留充足磁盘空间。
+发布包本身约 100 MB（内置 FFmpeg / FFprobe），装齐 Python 环境、推理运行库与默认模型后共占约 10 GB，请预留充足磁盘空间。
 
 ### 下载慢或连接失败
 
@@ -47,13 +47,13 @@
 发布版支持在线一键升级（源码 Git 目录默认不覆盖更新，请直接使用 `git pull`）：
 
 - **自动检测**：启动时默认后台查询 GitHub 最新正式版（忽略草稿与预发布版本）。可在右上角版本号弹窗关闭「启动时自动检测新版本」，或在 `config/config.json` 中设置 `"JAV_SUB_DISABLE_UPDATE_CHECK": "1"`。
-- **轻量更新**：点击升级或运行 `jav-sub-cli.cmd --update` 时，若本机 `bin/`（FFmpeg 组件）SHA-256 与新版 `release-manifest.json` 一致，会自动仅下载不含 `bin/` 的 `jav-sub-update.zip`（约 8 MB，支持跨任意版本直接升级）；组件缺失、变更或轻量包不可用时自动回退下载完整 `jav-sub-windows-x64.zip`。
+- **轻量更新**：点击升级或运行 `jav-sub-cli.cmd --update` 时，若本机 `bin/`（FFmpeg 组件）SHA-256 与新版 `release-manifest.json` 一致，会自动仅下载不含 `bin/` 的 `jav-sub-update.zip`（约 10 MB，支持跨任意版本直接升级）；组件缺失、变更或轻量包不可用时自动回退下载完整 `jav-sub-windows-x64.zip`。
 - **保留数据**：升级过程会自动校验安装包与文件清单，覆盖更新程序文件后自动重启，完整保留 `.venv`、`.python/`、`models/`、`config/`、`outputs/` 与 `cache/`。
 
 ### 语音识别模型可选更新
 
 - 程序内置推荐的 MOSS 主模型与音频投影（`mmproj`）校验信息，并在右上角版本号弹窗提供 **检查模型更新** 入口。本机已有默认权重且未关闭「启动时自动检测新版本」时，启动后也会在后台静默检查 Hugging Face 最新配对权重（仅提示，不自动下载）。
-- 本机已有完整旧权重时可直接继续使用，不会强制重下；若选择更新，程序会固定同一 Hugging Face 提交仅下载发生变化的文件，校验通过后统一切换（非内置校验的远端新版在切换前会先验证本地 CUDA 兼容性）。
+- 本机已有完整旧权重时可直接继续使用，不会强制重下；若选择更新，程序会固定同一 Hugging Face 提交仅下载发生变化的文件，校验通过后统一切换（非内置校验的远端新版在切换前会先验证本地推理运行库兼容性）。
 - 若在 `config/config.json` 中自定义了 `ASR_MODEL_REPO`、模型文件名或显式本地路径，将自动跳过默认模型更新提示。
 
 ## API 翻译
@@ -88,9 +88,9 @@ API 翻译与本地翻译均按批处理，遇到空译文、原文回显、假�
 
 默认使用本地翻译后端（`TRANSLATION_BACKEND=llamacpp`，搭配 `Hy-MT3-7B Q4`）：
 
-- **共享 CUDA 运行库**：MOSS 语音识别与本地翻译共用 `./models/runtime/llama-cpp/` 下的官方 Windows x64 CUDA 13.5 运行库（`b12977` 及配套 `cudart` DLL，约 630 MB），缺失时自动下载。
+- **共享推理运行库**：MOSS 语音识别与本地翻译共用 `./models/runtime/llama-cpp/` 下的官方 Windows x64 `llama.cpp`（`b12977`）运行库；缺失时按显卡自动下载——NVIDIA 显卡使用 CUDA 13.5 及配套 `cudart` DLL（约 630 MB），AMD 显卡使用 Vulkan 运行库（约 37 MB）。
 - **自适应显存**：首次本地翻译自动下载 `Hy-MT3-7B-Q4_K_M.gguf`（约 4.8 GB）。`LLAMACPP_CTX_SIZE` 与 `LLAMACPP_PARALLEL` 默认为 `auto`，启动时按模型 GGUF 几何参数与空闲显存自动推算并发槽数（每槽默认 `2048` 上下文、单句模式为 `1024`，8 GB 显卡常用 `4–5` 槽，12 GB+ 自动扩展至上限 `8` 槽），也可在 `config/config.json` 填写整数覆盖。
-- **离线覆盖**：如需手动提供运行库或权重，可将官方 Windows x64 CUDA 运行库解压到 `./models/runtime/llama-cpp/`（或在 `config/config.json` 设置 `LLAMACPP_SERVER_PATH`），并通过 `LLAMACPP_GGUF_PATH`（或 `LLAMACPP_MODEL_REPO` / `LLAMACPP_MODEL_FILE`）指定本地 GGUF 翻译模型。
+- **后端选择与离线覆盖**：`GPU_BACKEND` 默认为 `auto`（优先使用 NVIDIA CUDA，未检测到 NVIDIA 显卡时自动使用 AMD Vulkan），必要时可在 `config/config.json` 中手动设为 `cuda` 或 `vulkan`。如需手动提供运行库或权重，可将对应后端的官方 Windows x64 运行库解压到 `./models/runtime/llama-cpp/`（或在 `config/config.json` 设置 `LLAMACPP_SERVER_PATH`），并通过 `LLAMACPP_GGUF_PATH`（或 `LLAMACPP_MODEL_REPO` / `LLAMACPP_MODEL_FILE`）指定本地 GGUF 翻译模型。
 
 ## 翻译风格与词表
 
@@ -102,9 +102,9 @@ API 翻译与本地翻译均按批处理，遇到空译文、原文回显、假�
 
 ## 显卡与取消
 
-### CUDA 不可用或显存不足
+### 显卡不可用或显存不足
 
-语音识别与本地翻译均使用 NVIDIA CUDA 加速（驱动需支持 CUDA 13），不支持 CPU 回退。语音识别最低需要 4 GB 显存（`ASR_MIN_PHYSICAL_VRAM_MB` 默认 `4096`），搭配本地 7B 翻译推荐 8 GB 及以上显存。
+语音识别与本地翻译优先使用 NVIDIA CUDA 加速（驱动需支持 CUDA 13），无 NVIDIA 显卡时自动使用 AMD 独立显卡的 Vulkan 后端（实验性支持，请使用较新 AMD Adrenalin 驱动），不支持核显或 CPU 回退。语音识别最低需要 4 GB 物理显存（`ASR_MIN_PHYSICAL_VRAM_MB` 默认 `4096`），搭配本地 7B 翻译推荐 8 GB 及以上显存。
 
 ### 语音识别与自定义模型
 
@@ -156,7 +156,7 @@ API 翻译与本地翻译均按批处理，遇到空译文、原文回显、假�
 | `logs/` | 进程日志、识别/翻译子进程日志与任务 `.run.log` | 排查报错时查看；可在「存储与清理」中按 7 天前清理 `.log` 文件 |
 | `outputs/` | 历史任务归档（SRT、`.bilingual.json`、`.run.log`） | 删除任务卡不删归档，可通过「存储与清理」按清单安全清理 |
 | `cache/` | 任务状态库（`cache/web/state.db`）、单文件语音识别缓存（`cache/asr/chunks.db`，自动 LRU 上限 50,000 条 / 512 MB）与翻译缓存（`cache/llm/`） | 升级保留，用于中断续跑与复译复用；旧版 `v1.1.x` 识别 JSON 命中后会自动迁入 SQLite；发布版同步依赖不再沉淀 `cache/uv/` |
-| `models/` | 受管模型权重（`asr-managed/`、`hub/`）与 CUDA 运行库（`runtime/llama-cpp/`） | 升级保留，详见 [模型目录说明](../models/README.md) |
+| `models/` | 受管模型权重（`asr-managed/`、`hub/`）与推理运行库（`runtime/llama-cpp/`） | 升级保留，详见 [模型目录说明](../models/README.md) |
 | `tmp/` | 临时工作目录（提取音频、分块、升级暂存） | 成功任务自动清理，失败保留音频便于重试；可通过「存储与清理」释放残留 |
 
 ## 配置校验

@@ -6,20 +6,28 @@ import hashlib
 import json
 import logging
 import os
+import re
 import shutil
 import subprocess
+import sys
 import threading
 import time
 import zipfile
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Callable
+from typing import Any, Callable
 
 import httpx
 
-from core.errors import AppError, FatalCudaError, JobCancelledError
+from core.errors import AppError, FatalCudaError, JobCancelledError, format_exit_code
 from core.events import AppEvent, EventBus
+from core.gpu import (
+    GpuDeviceInfo,
+    probe_gpus,
+    resolve_gpu_backend_preference,
+    select_ggml_discrete_devices,
+)
 from core.paths import (
     WorkspacePaths,
     has_reparse_point_between,
@@ -36,8 +44,16 @@ logger = logging.getLogger(__name__)
 USER_AGENT = f"jav-sub/{read_app_version()}"
 PINNED_LLAMACPP_VERSION = "v1.1.1"
 PINNED_LLAMACPP_ABI_TAG = "b12977"
+REQUIRED_BASE_GGML_DLLS = ("ggml.dll", "ggml-base.dll", "llama.dll")
+REQUIRED_CUDA_BACKEND_DLL = "ggml-cuda.dll"
+REQUIRED_VULKAN_DLL = "ggml-vulkan.dll"
 REQUIRED_GGML_DLLS = ("ggml.dll", "ggml-base.dll", "ggml-cuda.dll", "llama.dll")
 REQUIRED_CUDA_DLL = "cublas64_13.dll"
+GGML_PROBE_JSON_PREFIX = "JAV_SUB_GGML_DEVICES_JSON:"
+_LIST_DEVICE_RE = re.compile(
+    r"^\s*((?:CUDA|Vulkan)\d+)\s*:\s*(.+?)\s*\((\d+)\s*MiB,\s*(\d+)\s*MiB\s+free\)",
+    re.IGNORECASE,
+)
 
 
 @dataclass(frozen=True)
@@ -50,6 +66,11 @@ class PinnedRuntimeSpec:
     cudart_name: str
     cudart_url: str
     cudart_sha256: str
+    backend: str = "cuda"
+    display_name: str = "CUDA"
+    required_backend_dll: str = REQUIRED_CUDA_BACKEND_DLL
+    size_hint: str = "~630 MB"
+    server_args: tuple[str, ...] = ()
 
 
 PINNED_CUDA13_RUNTIME = PinnedRuntimeSpec(
@@ -67,7 +88,36 @@ PINNED_CUDA13_RUNTIME = PinnedRuntimeSpec(
         "cudart-llama-bin-win-cuda-13.5-x64.zip"
     ),
     cudart_sha256="c2bf4cc202bfbaaa7a0b75f5082457c3811326947bb216059b72839d844e9cba",
+    backend="cuda",
+    display_name="CUDA",
+    required_backend_dll=REQUIRED_CUDA_BACKEND_DLL,
+    size_hint="~630 MB",
+    server_args=(),
 )
+
+PINNED_VULKAN_RUNTIME = PinnedRuntimeSpec(
+    version=PINNED_LLAMACPP_VERSION,
+    tag=PINNED_LLAMACPP_ABI_TAG,
+    archive_name="llama-b12977-bin-win-vulkan-x64.zip",
+    archive_url=(
+        "https://github.com/ggml-org/llama.cpp/releases/download/b12977/"
+        "llama-b12977-bin-win-vulkan-x64.zip"
+    ),
+    archive_sha256="7eb25d19b6279242eadcd6bca45a1ffb2660b7de7fe074014ae6e2dc739c511f",
+    cudart_name="",
+    cudart_url="",
+    cudart_sha256="",
+    backend="vulkan",
+    display_name="Vulkan",
+    required_backend_dll=REQUIRED_VULKAN_DLL,
+    size_hint="~37 MB",
+    server_args=("-fa", "on", "-sm", "none"),
+)
+
+
+def runtime_spec_for_backend(backend: str) -> PinnedRuntimeSpec:
+    return PINNED_VULKAN_RUNTIME if str(backend or "").strip().lower() == "vulkan" else PINNED_CUDA13_RUNTIME
+
 
 _RUNTIME_LOCK = threading.Condition(threading.Lock())
 _RUNTIME_INSTALLING = False
@@ -555,6 +605,279 @@ def check_gguf_ready(
     return (True, found)
 
 
+def _format_bytes_iec(num_bytes: int) -> str:
+    b = max(0, int(num_bytes))
+    if b >= 1024**3:
+        return f"{b / (1024**3):.2f} GiB"
+    if b >= 1024**2:
+        mib = b / (1024**2)
+        return f"{mib:.0f} MiB" if mib >= 10.0 else f"{mib:.1f} MiB"
+    return f"{max(1, b // 1024)} KiB" if b > 0 else "0 KiB"
+
+
+def _format_rate_iec(bytes_per_sec: float) -> str:
+    bps = max(0.0, float(bytes_per_sec))
+    if bps >= 1024**3:
+        return f"{bps / (1024**3):.2f} GiB/s"
+    if bps >= 1024**2:
+        return f"{bps / (1024**2):.1f} MiB/s"
+    return f"{bps / 1024:.0f} KiB/s"
+
+
+class DownloadProgressLogger:
+    """Throttled progress logger supporting HTTP streams, Xet dual-progress, retries, and resume."""
+
+    def __init__(
+        self,
+        label: str,
+        on_status: Callable[[str], None] | None,
+        *,
+        total_bytes: int = 0,
+        percent_step: float = 5.0,
+        max_interval_s: float = 30.0,
+        min_interval_s: float = 1.0,
+        clock: Callable[[], float] = time.monotonic,
+    ) -> None:
+        self.label = label
+        self._on_status = on_status
+        self.total_bytes = max(0, int(total_bytes or 0))
+        self.percent_step = max(0.5, float(percent_step))
+        self.max_interval_s = max(1.0, float(max_interval_s))
+        self.min_interval_s = max(0.0, float(min_interval_s))
+        self._clock = clock
+        self._started = False
+        self._initial_bytes = 0
+        self._has_explicit_transfer = False
+        self._start_t = 0.0
+        self._last_emit_t = 0.0
+        self._last_emitted_pct = 0.0
+        self._last_emitted_done = 0
+        self._last_emitted_transfer = 0
+        self._high_done = 0
+        self._high_transfer = 0
+        self._last_speed_t = 0.0
+        self._last_speed_transfer = 0
+        self._verifying_emitted = False
+
+    @property
+    def started(self) -> bool:
+        return self._started
+
+    def _emit(self, msg: str) -> None:
+        if self._on_status is not None and msg:
+            self._on_status(msg)
+
+    def emit_start(self, total_bytes: int | None = None, *, initial_bytes: int = 0) -> None:
+        if total_bytes is not None and int(total_bytes) > 0:
+            self.total_bytes = max(self.total_bytes, int(total_bytes))
+        if self._started:
+            return
+        self._started = True
+        now = self._clock()
+        init = max(0, int(initial_bytes or 0))
+        self._initial_bytes = init
+        self._start_t = now
+        self._last_emit_t = now
+        self._last_speed_t = now
+        self._high_done = init
+        self._high_transfer = init
+        self._last_emitted_done = init
+        self._last_emitted_transfer = init
+        self._last_speed_transfer = init
+        if self.total_bytes > 0:
+            self._last_emitted_pct = min(100.0, init * 100.0 / self.total_bytes)
+            self._emit(f"正在下载{self.label}（{_format_bytes_iec(self.total_bytes)}）...")
+        else:
+            self._emit(f"正在下载{self.label}...")
+
+    def update(
+        self,
+        *,
+        done_bytes: int,
+        total_bytes: int | None = None,
+        transfer_bytes: int | None = None,
+    ) -> None:
+        if self._on_status is None:
+            return
+        if total_bytes is not None and int(total_bytes) > 0:
+            self.total_bytes = max(self.total_bytes, int(total_bytes))
+        if not self._started:
+            self.emit_start(self.total_bytes)
+
+        now = self._clock()
+        done = max(0, int(done_bytes))
+        if transfer_bytes is not None:
+            xfer = max(0, int(transfer_bytes))
+            if not self._has_explicit_transfer:
+                self._has_explicit_transfer = True
+                self._high_transfer = max(self._initial_bytes, xfer)
+                self._last_emitted_transfer = self._initial_bytes
+                self._last_speed_transfer = self._initial_bytes
+        else:
+            xfer = self._high_transfer if self._has_explicit_transfer else done
+
+        if done < self._high_done or xfer < self._high_transfer:
+            self._high_done = done
+            self._high_transfer = xfer
+            self._last_speed_t = now
+            self._last_speed_transfer = xfer
+            return
+
+        self._high_done = done
+        self._high_transfer = xfer
+
+        if done <= self._last_emitted_done and xfer <= self._last_emitted_transfer:
+            return
+
+        dt_emit = now - self._last_emit_t
+        if dt_emit < self.min_interval_s:
+            return
+
+        if self.total_bytes > 0:
+            pct = min(100.0, done * 100.0 / self.total_bytes)
+            if pct >= 100.0:
+                return
+            should_emit = (pct - self._last_emitted_pct >= self.percent_step) or (
+                dt_emit >= self.max_interval_s
+            )
+        else:
+            pct = 0.0
+            should_emit = (dt_emit >= self.max_interval_s) or (
+                done - self._last_emitted_done >= 50 * 1024 * 1024
+            )
+        if not should_emit:
+            return
+
+        dt_speed = now - self._last_speed_t
+        delta_xfer = max(0, xfer - self._last_speed_transfer)
+        rate = (delta_xfer / dt_speed) if (dt_speed > 0.0 and delta_xfer > 0) else 0.0
+        speed_suffix = f"  {_format_rate_iec(rate)}" if rate > 0.0 else ""
+
+        if self.total_bytes > 0:
+            display_pct = min(99, int(pct))
+            if done == 0 and xfer > 0:
+                msg = (
+                    f"{self.label}  已接收 {_format_bytes_iec(xfer)} / "
+                    f"{_format_bytes_iec(self.total_bytes)}{speed_suffix}"
+                )
+            else:
+                msg = (
+                    f"{self.label}  {display_pct}%  {_format_bytes_iec(done)} / "
+                    f"{_format_bytes_iec(self.total_bytes)}{speed_suffix}"
+                )
+            self._last_emitted_pct = pct
+        else:
+            msg = f"{self.label}  已下载 {_format_bytes_iec(done)}{speed_suffix}"
+
+        self._last_emit_t = now
+        self._last_emitted_done = done
+        self._last_emitted_transfer = xfer
+        if xfer > self._last_speed_transfer:
+            self._last_speed_t = now
+            self._last_speed_transfer = xfer
+        self._emit(msg)
+
+    def emit_retry(self, attempt: int | None = None, total_attempts: int | None = None) -> None:
+        now = self._clock()
+        self._high_done = 0
+        self._high_transfer = 0
+        self._last_emitted_done = 0
+        self._last_emitted_transfer = 0
+        self._last_emitted_pct = 0.0
+        self._last_speed_t = now
+        self._last_speed_transfer = 0
+        self._last_emit_t = now
+        if attempt is not None and total_attempts is not None:
+            self._emit(f"{self.label}下载中断，正在重试（第 {attempt}/{total_attempts} 次）...")
+        else:
+            self._emit(f"{self.label}下载中断，正在重试...")
+
+    def emit_verifying(self) -> None:
+        if self._verifying_emitted:
+            return
+        self._verifying_emitted = True
+        self._emit(f"正在校验{self.label}...")
+
+    def emit_done(self, *, verified: bool = False) -> None:
+        if verified:
+            self._emit(f"{self.label}下载完成，校验通过")
+        else:
+            self._emit(f"{self.label}下载完成")
+
+
+def _make_hf_progress_tqdm_class(progress_logger: DownloadProgressLogger) -> type:
+    """Build a lightweight HF Hub `tqdm_class` compatible with both HTTP and Xet dual-progress."""
+
+    class _HfDownloadProgressBar:
+        def __init__(
+            self,
+            *args: Any,
+            total: int | None = None,
+            initial: int = 0,
+            **kwargs: Any,
+        ) -> None:
+            self.total = int(total or 0)
+            self.n = max(0, int(initial or 0))
+            self._transfer_n = self.n
+            self._rewind_reported = False
+            progress_logger.emit_start(self.total, initial_bytes=self.n)
+
+        def update(self, n: int | float = 1) -> None:
+            delta = int(n or 0)
+            if delta < 0:
+                self.n = max(0, self.n + delta)
+                if not self._rewind_reported:
+                    self._rewind_reported = True
+                    progress_logger.emit_retry()
+                return
+            self._rewind_reported = False
+            self.n += delta
+            progress_logger.update(
+                done_bytes=self.n,
+                total_bytes=self.total,
+                transfer_bytes=self._transfer_n,
+            )
+
+        def update_transfer(self, n: int | float = 1) -> None:
+            delta = int(n or 0)
+            if delta < 0:
+                self._transfer_n = max(0, self._transfer_n + delta)
+                if not self._rewind_reported:
+                    self._rewind_reported = True
+                    progress_logger.emit_retry()
+                return
+            self._rewind_reported = False
+            self._transfer_n += delta
+            progress_logger.update(
+                done_bytes=self.n,
+                total_bytes=self.total,
+                transfer_bytes=self._transfer_n,
+            )
+
+        def set_postfix_str(self, s: str = "", refresh: bool = True) -> None:
+            return None
+
+        def set_transfer_postfix_str(self, s: str = "", refresh: bool = True) -> None:
+            return None
+
+        def set_description(self, desc: str | None = None, refresh: bool = True) -> None:
+            return None
+
+        def refresh(self) -> None:
+            return None
+
+        def close(self) -> None:
+            return None
+
+        def __enter__(self) -> "_HfDownloadProgressBar":
+            return self
+
+        def __exit__(self, *_args: Any) -> None:
+            self.close()
+
+    return _HfDownloadProgressBar
+
+
 def resolve_gguf_files(
     paths: WorkspacePaths,
     snapshot: ConfigSnapshot,
@@ -562,6 +885,7 @@ def resolve_gguf_files(
     filenames: tuple[str, ...],
     explicit_paths: tuple[str, ...] = (),
     *,
+    file_labels: tuple[str, ...] = (),
     cancel_event: threading.Event | None = None,
     on_status: Callable[[str], None] | None = None,
 ) -> list[Path]:
@@ -584,17 +908,29 @@ def resolve_gguf_files(
         if loc is not None:
             resolved.append(loc)
             continue
-        if on_status is not None:
-            on_status(f"正在下载模型文件 {fname} ...")
-        downloaded = hf_hub_download(
-            repo_id=repo_id,
-            filename=fname,
-            cache_dir=str(hub_cache),
-            endpoint=snapshot.hf_endpoint,
+        label = (
+            file_labels[idx]
+            if idx < len(file_labels) and file_labels[idx].strip()
+            else f"模型文件 {fname}"
         )
+        prog = DownloadProgressLogger(label, on_status)
+        tqdm_cls = _make_hf_progress_tqdm_class(prog) if on_status is not None else None
+        dl_kwargs: dict[str, Any] = {
+            "repo_id": repo_id,
+            "filename": fname,
+            "cache_dir": str(hub_cache),
+            "endpoint": snapshot.hf_endpoint,
+        }
+        if tqdm_cls is not None:
+            dl_kwargs["tqdm_class"] = tqdm_cls
+        downloaded = hf_hub_download(**dl_kwargs)
+        if cancel_event is not None and cancel_event.is_set():
+            raise JobCancelledError("任务已取消")
         dpath = Path(downloaded).resolve()
         if not dpath.is_file() or dpath.stat().st_size <= 0:
             raise AppError("MODEL_DOWNLOAD_INCOMPLETE", f"模型文件下载不完整：{fname}")
+        if prog.started:
+            prog.emit_done(verified=False)
         resolved.append(dpath)
     return resolved
 
@@ -608,7 +944,34 @@ def _server_exe_in_dir(directory: Path) -> Path | None:
     return None
 
 
-def _runtime_missing_reason(runtime_dir: Path, *, require_ggml_dlls: bool = True) -> str | None:
+def select_runtime_spec(
+    snapshot: ConfigSnapshot,
+    paths: WorkspacePaths | None = None,
+    *,
+    probe_hardware: bool = True,
+) -> tuple[PinnedRuntimeSpec, list[GpuDeviceInfo]]:
+    """Select the pinned CUDA or Vulkan runtime spec based on preference and detected GPUs."""
+    pref = resolve_gpu_backend_preference(snapshot)
+    gpus = probe_gpus(snapshot) if probe_hardware else []
+    if pref == "vulkan" or (gpus and gpus[0].backend == "vulkan"):
+        return (PINNED_VULKAN_RUNTIME, gpus)
+    if pref == "cuda" or (gpus and gpus[0].backend == "cuda"):
+        return (PINNED_CUDA13_RUNTIME, gpus)
+    if (
+        paths is not None
+        and (paths.runtime_llama_dir / REQUIRED_VULKAN_DLL).is_file()
+        and not (paths.runtime_llama_dir / REQUIRED_CUDA_BACKEND_DLL).is_file()
+    ):
+        return (PINNED_VULKAN_RUNTIME, gpus)
+    return (PINNED_CUDA13_RUNTIME, gpus)
+
+
+def _runtime_missing_reason(
+    runtime_dir: Path,
+    *,
+    backend: str = "cuda",
+    require_ggml_dlls: bool = True,
+) -> str | None:
     if not runtime_dir.is_dir():
         return "missing_dir"
     if _server_exe_in_dir(runtime_dir) is None:
@@ -621,12 +984,21 @@ def _runtime_missing_reason(runtime_dir: Path, *, require_ggml_dlls: bool = True
                 return "corrupt_meta"
             if meta.get("tag") not in ("", PINNED_LLAMACPP_ABI_TAG):
                 return "version_mismatch"
+            meta_backend = str(meta.get("backend") or "").strip().lower()
+            if meta_backend and meta_backend != backend:
+                return "backend_mismatch"
         except (OSError, ValueError):
             return "corrupt_meta"
     if os.name == "nt":
-        if require_ggml_dlls and not all((runtime_dir / dll).is_file() for dll in REQUIRED_GGML_DLLS):
+        wanted_backend_dll = REQUIRED_VULKAN_DLL if backend == "vulkan" else REQUIRED_CUDA_BACKEND_DLL
+        other_backend_dll = REQUIRED_CUDA_BACKEND_DLL if backend == "vulkan" else REQUIRED_VULKAN_DLL
+        if not (runtime_dir / wanted_backend_dll).is_file():
+            if (runtime_dir / other_backend_dll).is_file():
+                return "backend_mismatch"
             return "missing_ggml_dlls"
-        if not (runtime_dir / REQUIRED_CUDA_DLL).is_file():
+        if require_ggml_dlls and not all((runtime_dir / dll).is_file() for dll in REQUIRED_BASE_GGML_DLLS):
+            return "missing_ggml_dlls"
+        if backend == "cuda" and not (runtime_dir / REQUIRED_CUDA_DLL).is_file():
             return "missing_cudart"
     return None
 
@@ -634,6 +1006,8 @@ def _runtime_missing_reason(runtime_dir: Path, *, require_ggml_dlls: bool = True
 def check_llama_runtime_ready(
     paths: WorkspacePaths,
     snapshot: ConfigSnapshot,
+    *,
+    backend: str | None = None,
 ) -> tuple[bool, str | None]:
     explicit = snapshot.raw("LLAMACPP_SERVER_PATH", "").strip()
     if explicit:
@@ -642,14 +1016,126 @@ def check_llama_runtime_ready(
             exe = _server_exe_in_dir(p)
             return (exe is not None, None if exe else "missing_explicit_server")
         return (p.is_file(), None if p.is_file() else "missing_explicit_server")
-    reason = _runtime_missing_reason(paths.runtime_llama_dir, require_ggml_dlls=True)
+    eff_backend = backend
+    if not eff_backend:
+        spec, _ = select_runtime_spec(snapshot, paths)
+        eff_backend = spec.backend
+    reason = _runtime_missing_reason(
+        paths.runtime_llama_dir,
+        backend=eff_backend,
+        require_ggml_dlls=True,
+    )
     return (reason is None, reason)
 
 
-def probe_llama_cuda_devices(server_exe: Path) -> list[str]:
+def parse_llama_device_lines(
+    lines: list[str],
+    *,
+    backend: str = "cuda",
+    allow_non_amd_vulkan: bool = False,
+) -> tuple[list[str], str]:
+    """Parse `llama-server --list-devices` lines for CUDA or Vulkan and pick the primary device."""
+    if backend == "vulkan":
+        parsed: list[tuple[int, int, str, str]] = []
+        for raw in lines:
+            stripped = raw.strip()
+            m = _LIST_DEVICE_RE.match(stripped)
+            if not m:
+                continue
+            dev_name, desc, total_s, _free_s = m.group(1), m.group(2), m.group(3), m.group(4)
+            if not dev_name.lower().startswith("vulkan"):
+                continue
+            total_mib = int(total_s)
+            is_amd = 1 if ("amd" in desc.lower() or "radeon" in desc.lower()) else 0
+            parsed.append((is_amd, total_mib, dev_name, stripped))
+        if not parsed:
+            return ([], "")
+        if not allow_non_amd_vulkan:
+            parsed = [item for item in parsed if item[0] == 1]
+        if not parsed:
+            return ([], "")
+        parsed.sort(key=lambda item: (item[0], item[1]), reverse=True)
+        return ([item[3] for item in parsed], parsed[0][2])
+
+    cuda_lines: list[str] = []
+    primary = ""
+    for raw in lines:
+        stripped = raw.strip()
+        low = stripped.lower()
+        m = _LIST_DEVICE_RE.match(stripped)
+        if m and m.group(1).lower().startswith("cuda"):
+            cuda_lines.append(stripped)
+            if not primary:
+                primary = m.group(1)
+        elif "cuda" in low and ("mib" in low or "nvidia" in low):
+            cuda_lines.append(stripped)
+    return (cuda_lines, primary)
+
+
+def probe_ggml_discrete_gpus(
+    runtime_dir: Path,
+    *,
+    backend: str = "cuda",
+    allow_non_amd_vulkan: bool = False,
+) -> tuple[list[dict[str, Any]], str]:
+    """Enumerate discrete `ggml` GPU devices in a short-lived subprocess without locking parent DLLs."""
+    backend_label = runtime_spec_for_backend(backend).display_name
+    src_dir = str(Path(__file__).resolve().parents[1])
+    env = dict(os.environ)
+    env["PYTHONPATH"] = src_dir + os.pathsep + env.get("PYTHONPATH", "")
+    env["PYTHONIOENCODING"] = "utf-8"
+    try:
+        res = subprocess.run(
+            [sys.executable, "-m", "asr.worker", "--probe-devices", str(Path(runtime_dir).resolve())],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=20,
+            env=env,
+            **_no_window_kwargs(),
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise FatalCudaError(f"无法启动本地 {backend_label} 推理运行库设备自检：{exc}") from exc
+
+    payload: dict[str, Any] | None = None
+    for line in res.stdout.splitlines():
+        if line.startswith(GGML_PROBE_JSON_PREFIX):
+            raw_json = line[len(GGML_PROBE_JSON_PREFIX) :].strip()
+            try:
+                parsed = json.loads(raw_json)
+                if isinstance(parsed, dict):
+                    payload = parsed
+            except ValueError:
+                payload = None
+
+    if res.returncode != 0:
+        err_detail = str(payload.get("error") or "").strip() if payload else ""
+        if err_detail:
+            raise FatalCudaError(f"本地 {backend_label} 推理运行库自检失败：{err_detail}")
+        raise FatalCudaError(
+            f"本地 {backend_label} 推理运行库自检异常退出（退出码 {format_exit_code(res.returncode)}）。"
+        )
+    if payload is None or payload.get("ok") is not True or not isinstance(payload.get("devices"), list):
+        raise FatalCudaError(f"本地 {backend_label} 推理运行库自检返回格式异常。")
+
+    return select_ggml_discrete_devices(
+        payload["devices"],
+        backend=backend,
+        allow_non_amd_vulkan=allow_non_amd_vulkan,
+    )
+
+
+def probe_llama_gpu_devices(
+    server_exe: Path,
+    *,
+    backend: str = "cuda",
+    allow_non_amd_vulkan: bool = False,
+) -> tuple[list[str], str]:
     env = dict(os.environ)
     rt_dir = str(server_exe.parent.resolve())
     env["PATH"] = rt_dir + os.pathsep + env.get("PATH", "")
+    backend_label = runtime_spec_for_backend(backend).display_name
     try:
         res = subprocess.run(
             [str(server_exe), "--list-devices"],
@@ -662,13 +1148,21 @@ def probe_llama_cuda_devices(server_exe: Path) -> list[str]:
             **_no_window_kwargs(),
         )
     except (OSError, subprocess.SubprocessError) as exc:
-        raise FatalCudaError(f"无法启动本地 CUDA 推理运行库自检：{exc}") from exc
+        raise FatalCudaError(f"无法启动本地 {backend_label} 推理运行库自检：{exc}") from exc
+    if res.returncode != 0:
+        raise FatalCudaError(
+            f"本地 {backend_label} 推理运行库自检异常退出（退出码 {format_exit_code(res.returncode)}）。"
+        )
     combined = f"{res.stdout}\n{res.stderr}"
-    devices = [
-        line.strip()
-        for line in combined.splitlines()
-        if "cuda" in line.lower() and ("mib" in line.lower() or "nvidia" in line.lower())
-    ]
+    return parse_llama_device_lines(
+        combined.splitlines(),
+        backend=backend,
+        allow_non_amd_vulkan=allow_non_amd_vulkan,
+    )
+
+
+def probe_llama_cuda_devices(server_exe: Path) -> list[str]:
+    devices, _primary = probe_llama_gpu_devices(server_exe, backend="cuda")
     return devices
 
 
@@ -687,6 +1181,7 @@ def stream_download_verified(
     on_mismatch: Callable[[str, str], Exception] | None = None,
     on_incomplete: Callable[[int, int], Exception] | None = None,
     on_failed: Callable[[Exception], Exception] | None = None,
+    on_retry: Callable[[int, int], None] | None = None,
     retry_non_app_only: bool = False,
 ) -> Path:
     """Download `url` atomically via a sibling `.part` file with optional SHA-256 and size checks."""
@@ -759,6 +1254,8 @@ def stream_download_verified(
                 raise
             last_err = exc
         if attempt + 1 < attempts:
+            if on_retry is not None:
+                on_retry(attempt + 2, max(1, attempts))
             time.sleep(1.5 * (attempt + 1))
 
     assert last_err is not None
@@ -777,15 +1274,10 @@ def _download_verified_zip(
     cancel_event: threading.Event | None = None,
     on_status: Callable[[str], None] | None = None,
 ) -> None:
-    last_report = 0.0
+    prog = DownloadProgressLogger(label, on_status)
 
     def _progress(downloaded: int, total: int) -> None:
-        nonlocal last_report
-        now = time.monotonic()
-        if on_status is not None and now - last_report >= 0.6:
-            last_report = now
-            detail = f"{downloaded * 100.0 / total:.0f}%" if total > 0 else f"{downloaded // (1024 * 1024)} MB"
-            on_status(f"下载 {label} ({detail})")
+        prog.update(done_bytes=downloaded, total_bytes=total)
 
     stream_download_verified(
         url,
@@ -795,12 +1287,14 @@ def _download_verified_zip(
         attempts=3,
         cancel_event=cancel_event,
         on_progress=_progress,
+        on_retry=prog.emit_retry,
         on_mismatch=lambda exp, act: AppError(
             "RUNTIME_CHECKSUM_MISMATCH",
             f"{label} SHA-256 校验不匹配（期望 {exp[:12]}...，实际 {act[:12]}...）",
         ),
         on_failed=lambda exc: AppError("RUNTIME_DOWNLOAD_FAILED", f"下载 {label} 失败：{exc}"),
     )
+    prog.emit_done(verified=True)
 
 
 def _extract_zip_flat_or_safe(zip_path: Path, target_dir: Path) -> None:
@@ -836,7 +1330,7 @@ def ensure_llama_runtime(
     cancel_event: threading.Event | None = None,
     on_status: Callable[[str], None] | None = None,
 ) -> Path:
-    """Return verified directory holding `llama-server` + `ggml*.dll` + `cudart` DLLs."""
+    """Return verified directory holding `llama-server` + `ggml*.dll` for active CUDA or Vulkan backend."""
     global _RUNTIME_INSTALLING
 
     explicit = snapshot.raw("LLAMACPP_SERVER_PATH", "").strip()
@@ -849,21 +1343,37 @@ def ensure_llama_runtime(
         raise AppError("LLAMACPP_PATH_INVALID", f"指定的 LLAMACPP_SERVER_PATH 无效：{explicit}")
 
     runtime_dir = paths.runtime_llama_dir
+    pref = resolve_gpu_backend_preference(snapshot)
+    spec, detected_gpus = select_runtime_spec(snapshot, paths)
+    backend_label = spec.display_name
 
+    waited_bg = False
     with _RUNTIME_LOCK:
         while _RUNTIME_INSTALLING:
+            if not waited_bg and on_status is not None:
+                waited_bg = True
+                on_status(f"本地 {backend_label} 推理运行库正在后台下载，等待准备完成...")
             if cancel_event is not None and cancel_event.is_set():
                 raise JobCancelledError("任务已取消")
             _RUNTIME_LOCK.wait(timeout=0.25)
 
-        reason = _runtime_missing_reason(runtime_dir, require_ggml_dlls=require_ggml_dlls)
+        reason = _runtime_missing_reason(
+            runtime_dir,
+            backend=spec.backend,
+            require_ggml_dlls=require_ggml_dlls,
+        )
         if reason is None:
             return runtime_dir
+
+        if not detected_gpus and pref == "auto":
+            raise FatalCudaError(
+                "未检测到可用的 NVIDIA (CUDA) 或 AMD (Vulkan) 独立显卡（已禁用 CPU 回退），请检查显卡与驱动。"
+            )
 
         if not snapshot.get("LLAMACPP_AUTO_DOWNLOAD", True):
             raise AppError(
                 "RUNTIME_MISSING",
-                f"本地 CUDA 推理运行库尚未就绪（{reason}），且已禁用自动下载（LLAMACPP_AUTO_DOWNLOAD=0）。",
+                f"本地 {backend_label} 推理运行库尚未就绪（{reason}），且已禁用自动下载（LLAMACPP_AUTO_DOWNLOAD=0）。",
             )
         _RUNTIME_INSTALLING = True
 
@@ -874,19 +1384,19 @@ def ensure_llama_runtime(
         stage_extract.mkdir(parents=True, exist_ok=True)
 
         with build_sync_http_client(snapshot, timeout_s=120.0) as client:
-            if reason == "missing_cudart" and runtime_dir.is_dir():
+            if spec.backend == "cuda" and reason == "missing_cudart" and runtime_dir.is_dir():
                 # In-place repair: copy existing verified runtime and add companion cudart DLLs.
                 for item in runtime_dir.iterdir():
                     if item.is_file():
                         shutil.copy2(item, stage_extract / item.name)
             else:
-                core_zip = stage_root / PINNED_CUDA13_RUNTIME.archive_name
+                core_zip = stage_root / spec.archive_name
                 _download_verified_zip(
                     client,
-                    PINNED_CUDA13_RUNTIME.archive_url,
+                    spec.archive_url,
                     core_zip,
-                    PINNED_CUDA13_RUNTIME.archive_sha256,
-                    label="CUDA 推理引擎",
+                    spec.archive_sha256,
+                    label=f"{backend_label} 推理引擎",
                     cancel_event=cancel_event,
                     on_status=on_status,
                 )
@@ -894,19 +1404,28 @@ def ensure_llama_runtime(
                 core_zip.unlink(missing_ok=True)
 
                 # Reuse existing CUDA 13 cudart DLLs on version upgrades when available.
-                if runtime_dir.is_dir() and (runtime_dir / REQUIRED_CUDA_DLL).is_file():
+                if (
+                    spec.backend == "cuda"
+                    and runtime_dir.is_dir()
+                    and (runtime_dir / REQUIRED_CUDA_DLL).is_file()
+                ):
                     for dll in runtime_dir.glob("cu*.dll"):
                         target_dll = stage_extract / dll.name
                         if not target_dll.exists():
                             shutil.copy2(dll, target_dll)
 
-            if os.name == "nt" and not (stage_extract / REQUIRED_CUDA_DLL).is_file():
-                cudart_zip = stage_root / PINNED_CUDA13_RUNTIME.cudart_name
+            if (
+                spec.backend == "cuda"
+                and os.name == "nt"
+                and spec.cudart_url
+                and not (stage_extract / REQUIRED_CUDA_DLL).is_file()
+            ):
+                cudart_zip = stage_root / spec.cudart_name
                 _download_verified_zip(
                     client,
-                    PINNED_CUDA13_RUNTIME.cudart_url,
+                    spec.cudart_url,
                     cudart_zip,
-                    PINNED_CUDA13_RUNTIME.cudart_sha256,
+                    spec.cudart_sha256,
                     label="CUDA 运行库 (cudart)",
                     cancel_event=cancel_event,
                     on_status=on_status,
@@ -918,18 +1437,33 @@ def ensure_llama_runtime(
         if exe is None:
             raise AppError("RUNTIME_INVALID", "解压后的运行库缺少 llama-server 可执行文件。")
 
-        devices = probe_llama_cuda_devices(exe)
-        if not devices:
+        if on_status is not None:
+            on_status(f"正在自检本地 {backend_label} 推理运行库...")
+        discrete_devs, _primary_dev = probe_ggml_discrete_gpus(
+            stage_extract,
+            backend=spec.backend,
+            allow_non_amd_vulkan=(pref == "vulkan"),
+        )
+        if not discrete_devs:
+            if spec.backend == "vulkan":
+                raise FatalCudaError(
+                    "本地 Vulkan 推理运行库未能识别到可用的 AMD Vulkan 独立显卡，请更新 AMD 显卡驱动。"
+                )
             raise FatalCudaError(
                 "本地 CUDA 推理运行库未能识别到 NVIDIA GPU，请更新显卡驱动（需支持 CUDA 13）。"
             )
+        devices = [
+            f"{d['name']}: {d['description']} ({d['total_mb']} MiB, {d['free_mb']} MiB free)"
+            for d in discrete_devs
+        ]
 
         write_json_atomic(
             stage_extract / "install-meta.json",
             {
-                "version": PINNED_CUDA13_RUNTIME.version,
-                "tag": PINNED_CUDA13_RUNTIME.tag,
-                "cudart_installed": True,
+                "version": spec.version,
+                "tag": spec.tag,
+                "backend": spec.backend,
+                "cudart_installed": spec.backend == "cuda",
                 "installed_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
                 "devices": devices,
             },
@@ -960,12 +1494,14 @@ def start_llama_runtime_prefetch(
     snapshot: ConfigSnapshot,
     event_bus: EventBus | None = None,
 ) -> None:
-    """Trigger non-blocking background download of the shared CUDA runtime if missing."""
+    """Trigger non-blocking background download of the shared CUDA/Vulkan runtime if missing."""
     global _PREFETCH_THREAD
     if not snapshot.get("LLAMACPP_AUTO_DOWNLOAD", True):
         return
-    ready, _ = check_llama_runtime_ready(paths, snapshot)
-    if ready:
+    # Offline fast-path: skip thread launch if a valid matching runtime is already present.
+    fast_spec, _ = select_runtime_spec(snapshot, paths, probe_hardware=False)
+    fast_ready, _ = check_llama_runtime_ready(paths, snapshot, backend=fast_spec.backend)
+    if fast_ready:
         return
 
     with _PREFETCH_LOCK:
@@ -974,6 +1510,16 @@ def start_llama_runtime_prefetch(
 
         def _worker() -> None:
             try:
+                spec, detected_gpus = select_runtime_spec(snapshot, paths, probe_hardware=True)
+                ready, _ = check_llama_runtime_ready(paths, snapshot, backend=spec.backend)
+                if ready:
+                    return
+                min_vram = int(snapshot.get("ASR_MIN_PHYSICAL_VRAM_MB", 4096))
+                if not detected_gpus or detected_gpus[0].total_mb < min_vram:
+                    logger.info("Background llama-cpp runtime prefetch skipped: no qualifying GPU detected")
+                    return
+                backend_label = spec.display_name
+
                 def _report(msg: str) -> None:
                     if event_bus is not None:
                         event_bus.publish(AppEvent(kind="log", message=msg, level="info"))
@@ -981,7 +1527,7 @@ def start_llama_runtime_prefetch(
                 ensure_llama_runtime(paths, snapshot, on_status=_report)
                 if event_bus is not None:
                     event_bus.publish(
-                        AppEvent(kind="log", message="本地 CUDA 推理运行库已准备就绪。", level="info")
+                        AppEvent(kind="log", message=f"本地 {backend_label} 推理运行库已准备就绪。", level="info")
                     )
             except Exception as exc:
                 logger.info("Background llama-cpp runtime prefetch deferred: %s", exc)

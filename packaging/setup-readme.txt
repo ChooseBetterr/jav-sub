@@ -15,9 +15,10 @@ jav-sub.exe 即可直接启动程序。
    控制台显示 Python 依赖安装进度，约占 75 MB 磁盘。
    中途断网或关闭窗口后重新双击 jav-sub.exe 会自动续装。
 
-语音识别与本地翻译共用本地 CUDA 推理运行库（约 630 MB，启动后自动准备到
-models\runtime\llama-cpp\）；语音识别模型（MOSS-Transcribe-Diarize BF16，约 1.8 GB）
-在首次识别时自动下载；本地翻译模型（Hy-MT3-7B Q4，约 4.8 GB）在首次本地翻译时自动下载。
+语音识别与本地翻译共用本地推理运行库（启动后按显卡自动准备到 models\runtime\llama-cpp\：
+NVIDIA 显卡为 CUDA 运行库约 630 MB，AMD 显卡为 Vulkan 运行库约 37 MB）；语音识别模型
+（MOSS-Transcribe-Diarize BF16，约 1.8 GB）在首次识别时自动下载；本地翻译模型
+（Hy-MT3-7B Q4，约 4.8 GB）在首次本地翻译时自动下载。
 
 批量处理时，任务列表按「运行中 -> 待处理/已暂停（实际执行顺序）-> 已结束」排列，
 可在列表顶部一键「全部暂停 / 全部开始」（释放显存并保留顺序与提取音频，重启后保持
@@ -38,7 +39,7 @@ models\runtime\llama-cpp\）；语音识别模型（MOSS-Transcribe-Diarize BF16
 展开「详细信息」或点击「查看发布页」）。
 检测到新版本时，待队列中未结束任务（含已暂停）全部完成或取消后，点击右上角高亮版本号
 即可查看更新说明并点「立即升级」，程序会自动下载
-（本机 bin\ 未变化时优先下载约 8 MB 的轻量更新包）、校验完整性、覆盖安装并重启。也可在命令行运行：
+（本机 bin\ 未变化时优先下载约 10 MB 的轻量更新包）、校验完整性、覆盖安装并重启。也可在命令行运行：
 
   jav-sub-cli.cmd --update
 
@@ -62,7 +63,7 @@ models\runtime\llama-cpp\）；语音识别模型（MOSS-Transcribe-Diarize BF16
 
   jav-sub-cli.cmd --doctor
 
-自检会检查程序文件、FFmpeg、CUDA 显卡与 Python 依赖，缺失依赖会自动补装。
+自检会检查程序文件、FFmpeg、可用独立显卡（NVIDIA CUDA / AMD Vulkan）与 Python 依赖，缺失依赖会自动补装。
 若提示缺少 Microsoft Edge WebView2 运行时，可在微软官网下载安装：
 https://developer.microsoft.com/en-us/microsoft-edge/webview2/
 
@@ -70,7 +71,8 @@ https://developer.microsoft.com/en-us/microsoft-edge/webview2/
 --------
 
 * 请解压到普通可写目录并预留约 10 GB 空间，勿放在 C:\Program Files。
-* 需要 NVIDIA 独立显卡与较新驱动（需支持 CUDA 13；语音识别最低 4 GB 显存，搭配本地翻译推荐 >= 8 GB 显存）。
+* 需要 NVIDIA 独立显卡（驱动支持 CUDA 13）或 AMD 独立显卡（Vulkan，实验性支持）；
+  语音识别最低 4 GB 物理显存，搭配本地翻译推荐 >= 8 GB 显存。
 * 反馈问题时可提供 logs\ 下对应的 .run.log、app-<PID>.log 或 asr-worker-*.log 片段，
   请勿附带 API Key 或 config\config.json。
 

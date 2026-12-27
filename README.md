@@ -4,7 +4,7 @@
 
 [**⬇ 下载 Windows 发布包**](https://github.com/jaykwok/jav-sub/releases/latest/download/jav-sub-windows-x64.zip) · [版本说明](https://github.com/jaykwok/jav-sub/releases/latest) · [快速开始](#快速开始) · [翻译模式](#选择翻译模式) · [升级与模型更新](#升级与模型更新) · [常见问题](#常见问题)
 
-> **适用环境**：Windows 10/11 + NVIDIA 显卡（推荐 ≥ 8 GB 显存）。字幕默认保存到视频所在目录。
+> **适用环境**：Windows 10/11 + NVIDIA（CUDA 13）或 AMD（Vulkan，实验性支持）独立显卡（推荐 ≥ 8 GB 显存）。字幕默认保存到视频所在目录。
 
 如果 `jav-sub` 对你有帮助，欢迎点击页面右上角的 **Star** 支持一下！
 
@@ -19,7 +19,7 @@
 | 项目 | 要求 |
 | --- | --- |
 | **系统** | Windows 10 / 11（64 位） |
-| **显卡** | NVIDIA 独立显卡，推荐 **8 GB 及以上显存**（驱动需支持 CUDA 13；仅语音识别最低 4 GB 显存） |
+| **显卡** | NVIDIA 独立显卡（驱动支持 CUDA 13）或 AMD 独立显卡（Vulkan，实验性支持），推荐 **8 GB 及以上显存**（仅语音识别最低 4 GB 物理显存） |
 | **磁盘** | 解压到普通可写目录（勿放 `C:\Program Files`），预留约 **10 GB** 空间 |
 | **网络** | 首次安装依赖与下载模型需联网（建议准备代理）；API 翻译全程需联网 |
 
@@ -34,11 +34,11 @@
 | --- | --- | --- |
 | FFmpeg / FFprobe | 已内置在发布包 `bin\` 目录，无需安装 | 已含 |
 | Python 与运行依赖 | 首次双击启动自动安装（`uv` 缺失时自动从 PyPI 获取） | ~75 MB |
-| 本地 CUDA 推理运行库（`llama.cpp` + `cudart`） | 启动后在后台自动下载到 `models\runtime\llama-cpp\`（语音识别与本地翻译共用） | ~630 MB |
+| 本地推理运行库（`llama.cpp`） | 启动后按显卡自动下载到 `models\runtime\llama-cpp\`（语音识别与本地翻译共用） | NVIDIA ~630 MB / AMD ~37 MB |
 | 语音识别模型（MOSS-Transcribe-Diarize BF16） | 首次识别自动下载到 `models\` | ~1.8 GB |
 | 本地翻译模型（Hy-MT3-7B Q4） | 首次本地翻译自动下载到 `models\` | ~4.8 GB |
 
-下载或安装中途中断后，重新双击 `jav-sub.exe` 会自动续传或复用已完成部分。
+下载进度与实时网速会在底部 **运行日志** 中持续刷新；下载或安装中途中断后，重新双击 `jav-sub.exe` 会自动续传或复用已完成部分。
 
 </details>
 
@@ -63,7 +63,7 @@
 
 ### 本地翻译（Hy-MT3-7B Q4）
 
-- 默认已启用，无需手动安装 `llama.cpp` 或填写模型路径；首次运行会自动准备 CUDA 运行库与 `Hy-MT3-7B-Q4_K_M.gguf`（约 4.8 GB）。
+- 默认已启用，无需手动安装 `llama.cpp` 或填写模型路径；首次运行会自动准备对应显卡的推理运行库（NVIDIA CUDA / AMD Vulkan）与 `Hy-MT3-7B-Q4_K_M.gguf`（约 4.8 GB）。
 - 程序会按显存自动适配上下文与并发，支持切换 **默认 / 色气 / 自定义** 翻译风格与微调词表；7B 模型对省略主语的复杂句偶有误判，重要字幕建议复查。离线放置与参数调优见 [本地翻译](docs/ADVANCED.md#本地翻译)。
 
 ### API 翻译（OpenAI 兼容）
@@ -121,7 +121,7 @@ flowchart TD
 
 1. 检测到新版本后，右上角版本号会显示 **↑ 新版本**，点击可查看更新说明；若 GitHub API 触发频率限制，会自动回退至发布页跳转链接检测正式版，遇到其他检查失败可展开 **详细信息** 或点击 **查看发布页**。
 2. 等待队列中全部未结束任务（含已暂停）完成或取消，并关闭同目录的其他程序窗口后，点击 **立即升级**。
-3. 程序会自动下载更新包（本机 `bin/` 未变化时仅下载约 8 MB 的轻量更新包）、校验并覆盖安装，完成后自动重启进入新版本。
+3. 程序会自动下载更新包（本机 `bin/` 未变化时仅下载约 10 MB 的轻量更新包）、校验并覆盖安装，完成后自动重启进入新版本。
 
 也可在程序目录打开 PowerShell 执行命令行升级：
 
@@ -152,7 +152,7 @@ flowchart TD
 | --- | --- |
 | 程序打不开或环境异常 | 双击 `jav-sub-cli.cmd`（或在终端运行 `.\jav-sub-cli.cmd --doctor`）自检修复，见 [启动与下载](docs/ADVANCED.md#启动与下载) |
 | 下载慢或连接超时 | 在左侧「网络代理」填写代理并测试，或运行 `.\jav-sub-cli.cmd --proxy <地址>`，见 [启动与下载](docs/ADVANCED.md#启动与下载) |
-| CUDA 不可用或显存不足 | 关闭占显存的程序、更新 NVIDIA 驱动（推荐 ≥ 8 GB 显存），见 [显卡与取消](docs/ADVANCED.md#显卡与取消) |
+| 显卡不可用或显存不足 | 关闭占显存的程序、更新 NVIDIA（CUDA 13）或 AMD（Adrenalin Vulkan）驱动（推荐 ≥ 8 GB 显存），见 [显卡与取消](docs/ADVANCED.md#显卡与取消) |
 | API 报错或模型不可用 | 检查 Key、Base URL 与 `/chat/completions` 接口支持，见 [API 翻译](docs/ADVANCED.md#api-翻译) |
 | 译文有明显偏差 | 可切换翻译风格、微调默认部位译词或添加自定义术语表，或改用 [API 翻译](#api-翻译openai-兼容) |
 | 卡在「停止中」或提示 GPU 未释放 | 按顶部提示条等待清理，必要时点「重新检查」或「重试清理」，见 [显卡与取消](docs/ADVANCED.md#显卡与取消) |

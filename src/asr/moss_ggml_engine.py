@@ -1,7 +1,7 @@
-"""Pure-Python ctypes CUDA inference engine for MOSS-Transcribe-Diarize GGUF.
+"""Pure-Python ctypes GPU (CUDA / Vulkan) inference engine for MOSS-Transcribe-Diarize GGUF.
 
 Drives official upstream ``ggml-org/llama.cpp`` (pinned ``v1.1.1`` / ``b12977``)
-shared libraries (`ggml-base.dll`, `ggml.dll`, `ggml-cuda.dll`, `llama.dll`):
+shared libraries (`ggml-base.dll`, `ggml.dll`, `ggml-cuda.dll` / `ggml-vulkan.dll`, `llama.dll`):
 1. Audio encoder: 24-layer Whisper-Medium (pure F32 SDPA) + 4x time-merge + VQAdaptor.
 2. Decoder: Qwen3-0.6B GGUF with interleaved 5-second digit embedding anchors.
 3. Repetition guard: exact HF repetition penalty plus structural-token-exempt
@@ -26,9 +26,11 @@ import numpy as np
 try:
     from asr.moss_mel import extract_moss_mel_chunks
     from asr.moss_spec import detect_moss_repetition_loop, detect_token_cycle
+    from core.gpu import select_ggml_discrete_devices
 except ImportError:  # pragma: no cover
     from moss_mel import extract_moss_mel_chunks
     from moss_spec import detect_moss_repetition_loop, detect_token_cycle
+    from core.gpu import select_ggml_discrete_devices
 
 logger = logging.getLogger(__name__)
 
@@ -44,6 +46,7 @@ GGML_STATUS_SUCCESS = 0
 LLAMA_PROCESS_TYPE_DECODE = 1
 LLAMA_FLASH_ATTN_TYPE_ENABLED = 1
 LLAMA_SPLIT_MODE_NONE = 0
+GGML_PROBE_JSON_PREFIX = "JAV_SUB_GGML_DEVICES_JSON:"
 
 DEFAULT_BASE_N_CTX = 8192
 MAX_SAFE_N_CTX = 32768
@@ -257,6 +260,10 @@ class _GgmlLlamaLibs:
 
         b.ggml_backend_dev_name.argtypes = [c_vp]
         b.ggml_backend_dev_name.restype = c_cp
+        b.ggml_backend_dev_description.argtypes = [c_vp]
+        b.ggml_backend_dev_description.restype = c_cp
+        b.ggml_backend_dev_memory.argtypes = [c_vp, ctypes.POINTER(c_sz), ctypes.POINTER(c_sz)]
+        b.ggml_backend_dev_memory.restype = None
         b.ggml_backend_dev_type.argtypes = [c_vp]
         b.ggml_backend_dev_type.restype = c_i32
         b.ggml_backend_dev_init.argtypes = [c_vp, c_cp]
@@ -456,11 +463,60 @@ class _GgmlLlamaLibs:
             )
 
 
+def _collect_ggml_gpu_devices(libs: _GgmlLlamaLibs) -> list[tuple[dict[str, Any], Any]]:
+    """Collect discrete `GGML_BACKEND_DEVICE_TYPE_GPU` `(info, dev_handle)` pairs from loaded libs."""
+    b = libs.ggml_base
+    g = libs.ggml
+    out: list[tuple[dict[str, Any], Any]] = []
+    n_devs = int(g.ggml_backend_dev_count())
+    for i in range(n_devs):
+        dev = g.ggml_backend_dev_get(i)
+        dtype = int(b.ggml_backend_dev_type(dev))
+        if dtype != GGML_BACKEND_DEVICE_TYPE_GPU:
+            continue
+        name = (b.ggml_backend_dev_name(dev) or b"").decode("utf-8", "replace").strip()
+        upper_name = name.upper()
+        if upper_name.startswith("CUDA"):
+            backend = "cuda"
+        elif upper_name.startswith("VULKAN"):
+            backend = "vulkan"
+        else:
+            continue
+        desc = (b.ggml_backend_dev_description(dev) or b"").decode("utf-8", "replace").strip()
+        free_b = ctypes.c_size_t(0)
+        tot_b = ctypes.c_size_t(0)
+        b.ggml_backend_dev_memory(dev, ctypes.byref(free_b), ctypes.byref(tot_b))
+        out.append(
+            (
+                {
+                    "name": name,
+                    "description": desc,
+                    "type": dtype,
+                    "backend": backend,
+                    "total_mb": int(tot_b.value // (1024 * 1024)),
+                    "free_mb": int(free_b.value // (1024 * 1024)),
+                },
+                dev,
+            )
+        )
+    return out
+
+
+def enumerate_ggml_gpu_devices(runtime_dir: Path) -> list[dict[str, Any]]:
+    """Enumerate discrete `GGML_BACKEND_DEVICE_TYPE_GPU` CUDA/Vulkan devices from `runtime_dir`."""
+    return [info for info, _dev in _collect_ggml_gpu_devices(_GgmlLlamaLibs(runtime_dir))]
+
+
 class MossAudioEncoderGgml:
-    """GGML CUDA Whisper-Medium (24L) + 4x time-merge + VQAdaptor from `mmproj-*.gguf`."""
+    """GGML GPU (CUDA / Vulkan) Whisper-Medium (24L) + 4x time-merge + VQAdaptor from `mmproj-*.gguf`."""
 
     def __init__(
-        self, libs: _GgmlLlamaLibs, mmproj_path: Path, gpu_device_index: int = 0
+        self,
+        libs: _GgmlLlamaLibs,
+        mmproj_path: Path,
+        gpu_device_index: int = 0,
+        *,
+        allow_non_amd_vulkan: bool = False,
     ) -> None:
         self.libs = libs
         self.b = libs.ggml_base
@@ -475,23 +531,28 @@ class MossAudioEncoderGgml:
         self.vq_galloc = None
         self.digit_embd: np.ndarray | None = None
 
-        cuda_devs = []
-        n_devs = self.g.ggml_backend_dev_count()
-        for i in range(n_devs):
-            dev = self.g.ggml_backend_dev_get(i)
-            name = (self.b.ggml_backend_dev_name(dev) or b"").decode("utf-8", "replace")
-            dtype = self.b.ggml_backend_dev_type(dev)
-            if name.upper().startswith("CUDA") and dtype == GGML_BACKEND_DEVICE_TYPE_GPU:
-                cuda_devs.append((name, dev))
-        if not cuda_devs or gpu_device_index < 0 or gpu_device_index >= len(cuda_devs):
+        collected = _collect_ggml_gpu_devices(libs)
+        handle_by_name = {info["name"]: dev for info, dev in collected}
+        raw_infos = [info for info, _dev in collected]
+        has_cuda = any(info["backend"] == "cuda" for info in raw_infos)
+        selected, _primary = select_ggml_discrete_devices(
+            raw_infos,
+            backend="cuda" if has_cuda else "vulkan",
+            allow_non_amd_vulkan=allow_non_amd_vulkan,
+        )
+
+        if not selected or gpu_device_index < 0 or gpu_device_index >= len(selected):
             raise RuntimeError(
-                f"ggml CUDA 设备不可用（检测到 {len(cuda_devs)} 张，请求索引 {gpu_device_index}）；"
-                "正式 ASR 流程已禁用 CPU 回退。请检查 NVIDIA 驱动与 CUDA 运行库。"
+                f"ggml GPU 设备不可用（检测到 {len(selected)} 张独立显卡，请求索引 {gpu_device_index}）；"
+                "正式 ASR 流程已禁用 CPU 回退。请检查显卡驱动与推理运行库。"
             )
-        self.device_name, self.gpu_dev = cuda_devs[gpu_device_index]
+        chosen = selected[gpu_device_index]
+        self.device_name = str(chosen["name"])
+        self.device_description = str(chosen["description"])
+        self.gpu_dev = handle_by_name[self.device_name]
         self.backend = self.b.ggml_backend_dev_init(self.gpu_dev, None)
         if not self.backend:
-            raise RuntimeError(f"无法初始化 ggml CUDA 后端 {self.device_name}")
+            raise RuntimeError(f"无法初始化 ggml 后端 {self.device_name}")
         self.buft = self.b.ggml_backend_get_default_buffer_type(self.backend)
 
         try:
@@ -535,7 +596,7 @@ class MossAudioEncoderGgml:
             self.weights_ctx, self.backend
         )
         if not self.weights_buf:
-            raise RuntimeError("CUDA 显存不足：无法为 MOSS 音频编码器分配权重缓冲。")
+            raise RuntimeError("GPU 显存不足：无法为 MOSS 音频编码器分配权重缓冲。")
         self.b.ggml_backend_buffer_set_usage(self.weights_buf, 1)
 
         data_offset = int(self.b.gguf_get_data_offset(self.gguf_ctx))
@@ -679,12 +740,12 @@ class MossAudioEncoderGgml:
             b.ggml_build_forward_expand(gf, cur)
 
             if not b.ggml_gallocr_alloc_graph(self.whisper_galloc, gf):
-                raise RuntimeError("CUDA out of memory allocating Whisper encoder compute graph")
+                raise RuntimeError("GPU out of memory allocating Whisper encoder compute graph")
 
             b.ggml_backend_tensor_set(inp, mel.ctypes.data, 0, mel.nbytes)
             status = b.ggml_backend_graph_compute(self.backend, gf)
             if status != GGML_STATUS_SUCCESS:
-                raise RuntimeError(f"Whisper encoder CUDA graph compute failed (status={status})")
+                raise RuntimeError(f"Whisper encoder GPU graph compute failed (status={status})")
 
             out = np.empty((n_pos, self.n_embd), dtype=np.float32)
             b.ggml_backend_tensor_get(cur, out.ctypes.data, 0, out.nbytes)
@@ -736,12 +797,12 @@ class MossAudioEncoderGgml:
             b.ggml_build_forward_expand(gf, cur)
 
             if not b.ggml_gallocr_alloc_graph(self.vq_galloc, gf):
-                raise RuntimeError("CUDA out of memory allocating VQAdaptor graph")
+                raise RuntimeError("GPU out of memory allocating VQAdaptor graph")
 
             b.ggml_backend_tensor_set(inp, feat.ctypes.data, 0, feat.nbytes)
             status = b.ggml_backend_graph_compute(self.backend, gf)
             if status != GGML_STATUS_SUCCESS:
-                raise RuntimeError(f"VQAdaptor CUDA graph compute failed (status={status})")
+                raise RuntimeError(f"VQAdaptor GPU graph compute failed (status={status})")
 
             out = np.empty((n_tokens, self.proj_dim), dtype=np.float32)
             b.ggml_backend_tensor_get(cur, out.ctypes.data, 0, out.nbytes)
@@ -804,7 +865,7 @@ class MossDecodeOutput:
 
 
 class MossGgmlEngine:
-    """Self-owned CUDA MOSS-Transcribe-Diarize engine (AudioEncoder + Qwen3-0.6B decoder)."""
+    """Self-owned GPU (CUDA / Vulkan) MOSS-Transcribe-Diarize engine (AudioEncoder + Qwen3-0.6B decoder)."""
 
     def __init__(
         self,
@@ -815,6 +876,7 @@ class MossGgmlEngine:
         n_ctx: int = DEFAULT_BASE_N_CTX,
         n_batch: int = 1024,
         gpu_device_index: int = 0,
+        allow_non_amd_vulkan: bool = False,
     ) -> None:
         self.libs = _GgmlLlamaLibs(runtime_dir)
         self.l = self.libs.llama
@@ -827,6 +889,7 @@ class MossGgmlEngine:
         self.ctx = None
         self.batch_ext = None
         self.encoder = None
+        self._dev_arr = None
         self.base_n_ctx = int(n_ctx)
         self.n_ctx = int(n_ctx)
         self.n_batch = int(n_batch)
@@ -836,17 +899,20 @@ class MossGgmlEngine:
                 self.libs,
                 mmproj_path,
                 gpu_device_index=gpu_device_index,
+                allow_non_amd_vulkan=allow_non_amd_vulkan,
             )
 
             mp = self.l.llama_model_default_params()
             mp.n_gpu_layers = 999
             mp.split_mode = LLAMA_SPLIT_MODE_NONE
-            mp.main_gpu = int(gpu_device_index)
+            mp.main_gpu = 0
+            self._dev_arr = (ctypes.c_void_p * 2)(self.encoder.gpu_dev, None)
+            mp.devices = ctypes.cast(self._dev_arr, ctypes.c_void_p)
             self.model = self.l.llama_model_load_from_file(
                 str(Path(model_path).resolve()).encode("utf-8"), mp
             )
             if not self.model:
-                raise RuntimeError(f"CUDA out of memory or invalid GGUF loading MOSS decoder: {model_path}")
+                raise RuntimeError(f"GPU out of memory or invalid GGUF loading MOSS decoder: {model_path}")
 
             self.vocab = self.l.llama_model_get_vocab(self.model)
             self.n_vocab = int(self.l.llama_vocab_n_tokens(self.vocab))
@@ -890,7 +956,7 @@ class MossGgmlEngine:
         self.ctx = self.l.llama_init_from_model(self.model, cp)
         if not self.ctx:
             raise RuntimeError(
-                f"CUDA out of memory creating llama_context (n_ctx={n_ctx})"
+                f"GPU out of memory creating llama_context (n_ctx={n_ctx})"
             )
         self.n_ctx = int(n_ctx)
         self.batch_ext = self.l.llama_batch_ext_init(self.ctx)
@@ -1276,6 +1342,7 @@ class MossGgmlEngine:
         if getattr(self, "model", None):
             self.l.llama_model_free(self.model)
             self.model = None
+        self._dev_arr = None
         if getattr(self, "encoder", None):
             self.encoder.close()
             self.encoder = None

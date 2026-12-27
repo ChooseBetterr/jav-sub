@@ -380,6 +380,7 @@ class PipelineRunner:
                     snapshot,
                     cancel_event=cancel_event,
                     on_stage=_report_stage,
+                    on_status=_log,
                     on_warning=lambda msg: _log(msg, level="warn"),
                     out_degraded_ranges=asr_degraded_ranges,
                 )
@@ -407,6 +408,7 @@ class PipelineRunner:
                     max_workers_override=int(job["max_workers"]),
                     cancel_event=cancel_event,
                     on_stage=_report_stage,
+                    on_status=_log,
                 )
 
             if cancel_event is not None and cancel_event.is_set():

@@ -30,7 +30,12 @@ from core.errors import (
     format_exit_code,
     is_fatal_cuda_error,
 )
-from core.gpu import GpuCoordinator, require_cuda_gpu, terminate_process_tree
+from core.gpu import (
+    GpuCoordinator,
+    require_cuda_gpu,
+    resolve_gpu_backend_preference,
+    terminate_process_tree,
+)
 from core.hub import ensure_llama_runtime
 from core.model_updater import ensure_asr_model_pair, inspect_local_asr_pair
 from core.paths import WorkspacePaths, no_window_kwargs as _no_window_kwargs
@@ -47,7 +52,7 @@ class AsrWorkerManager:
         self.gpu = gpu
         self._lock = threading.Lock()
         self._proc: subprocess.Popen[str] | None = None
-        self._loaded_key: tuple[str, str, str, str, str] | None = None
+        self._loaded_key: tuple[Any, ...] | None = None
         self._idle_timer: threading.Timer | None = None
         self.gpu.register_evict_hook("asr", self.shutdown)
 
@@ -102,7 +107,9 @@ class AsrWorkerManager:
         *,
         model_sha256: str = "",
         mmproj_sha256: str = "",
+        allow_non_amd_vulkan: bool = False,
         cancel_event: threading.Event | None,
+        on_status: Callable[[str], None] | None = None,
     ) -> subprocess.Popen[str]:
         desired_key = (
             str(runtime_dir),
@@ -110,6 +117,7 @@ class AsrWorkerManager:
             str(mmproj_path),
             str(model_sha256 or "").lower(),
             str(mmproj_sha256 or "").lower(),
+            bool(allow_non_amd_vulkan),
         )
         with self._lock:
             self._cancel_idle_timer_unlocked()
@@ -124,6 +132,9 @@ class AsrWorkerManager:
 
         if cancel_event is not None and cancel_event.is_set():
             raise JobCancelledError("任务已取消")
+
+        if on_status is not None:
+            on_status("正在加载语音识别模型，请稍候...")
 
         self.paths.logs_dir.mkdir(parents=True, exist_ok=True)
         env = dict(os.environ)
@@ -160,6 +171,7 @@ class AsrWorkerManager:
                 "model_path": str(model_path),
                 "mmproj_path": str(mmproj_path),
                 "gpu_index": 0,
+                "allow_non_amd_vulkan": bool(allow_non_amd_vulkan),
             },
             timeout_s=180.0,
             cancel_event=cancel_event,
@@ -173,6 +185,8 @@ class AsrWorkerManager:
 
         with self._lock:
             self._loaded_key = desired_key
+        if on_status is not None:
+            on_status("语音识别引擎已就绪")
         return proc
 
     def _send_command(
@@ -227,6 +241,7 @@ class AsrWorkerManager:
         *,
         cancel_event: threading.Event | None = None,
         on_stage: Callable[[str, int, int], None] | None = None,
+        on_status: Callable[[str], None] | None = None,
         on_warning: Callable[[str], None] | None = None,
         out_degraded_ranges: list[dict[str, Any]] | None = None,
     ) -> list[dict[str, Any]]:
@@ -243,6 +258,7 @@ class AsrWorkerManager:
                 cache,
                 cancel_event=cancel_event,
                 on_stage=on_stage,
+                on_status=on_status,
                 on_warning=on_warning,
                 out_degraded_ranges=out_degraded_ranges,
             )
@@ -255,6 +271,7 @@ class AsrWorkerManager:
         *,
         cancel_event: threading.Event | None = None,
         on_stage: Callable[[str, int, int], None] | None = None,
+        on_status: Callable[[str], None] | None = None,
         on_warning: Callable[[str], None] | None = None,
         out_degraded_ranges: list[dict[str, Any]] | None = None,
     ) -> list[dict[str, Any]]:
@@ -430,7 +447,7 @@ class AsrWorkerManager:
                 return self._flatten_global_segments(chunks, global_map)
 
         min_vram = int(snapshot.get("ASR_MIN_PHYSICAL_VRAM_MB", 4096))
-        require_cuda_gpu(gpu_index=0, min_physical_vram_mb=min_vram)
+        require_cuda_gpu(gpu_index=0, min_physical_vram_mb=min_vram, snapshot=snapshot)
 
         if on_stage is not None:
             on_stage("asr_loading", 0, 1)
@@ -440,6 +457,7 @@ class AsrWorkerManager:
             snapshot,
             require_ggml_dlls=True,
             cancel_event=cancel_event,
+            on_status=on_status,
         )
         active_pair = (
             local_pair
@@ -448,6 +466,7 @@ class AsrWorkerManager:
                 self.paths,
                 snapshot,
                 cancel_event=cancel_event,
+                on_status=on_status,
             )
         )
         model_path = active_pair.model_path
@@ -476,6 +495,8 @@ class AsrWorkerManager:
         seams: list[dict[str, Any]] = pre_seams
         global_map = {}
 
+        allow_non_amd_vk = resolve_gpu_backend_preference(snapshot) == "vulkan"
+
         with self.gpu.lease(
             "asr",
             cancel_event=cancel_event,
@@ -487,7 +508,9 @@ class AsrWorkerManager:
                 mmproj_path,
                 model_sha256=model_sha256,
                 mmproj_sha256=mmproj_sha256,
+                allow_non_amd_vulkan=allow_non_amd_vk,
                 cancel_event=cancel_event,
+                on_status=on_status,
             )
             if on_stage is not None:
                 on_stage("asr_transcribing", done_count, total)
@@ -515,6 +538,7 @@ class AsrWorkerManager:
                             mmproj_path,
                             model_sha256=model_sha256,
                             mmproj_sha256=mmproj_sha256,
+                            allow_non_amd_vulkan=allow_non_amd_vk,
                             cancel_event=cancel_event,
                         )
                     cmd_payload: dict[str, Any] = {
@@ -1174,6 +1198,7 @@ def run_worker_stdio_loop() -> int:
                         model_path=Path(req["model_path"]),
                         mmproj_path=Path(req["mmproj_path"]),
                         gpu_device_index=int(req.get("gpu_index", 0)),
+                        allow_non_amd_vulkan=bool(req.get("allow_non_amd_vulkan", False)),
                     )
                     sys.stdout.write(json.dumps({"ok": True}) + "\n")
                     sys.stdout.flush()
@@ -1249,5 +1274,24 @@ def run_worker_stdio_loop() -> int:
     return 0
 
 
+def run_device_probe_cli(runtime_dir: Path) -> int:
+    """Short-lived CLI probe returning discrete `GGML_BACKEND_DEVICE_TYPE_GPU` devices as JSON."""
+    from asr.moss_ggml_engine import GGML_PROBE_JSON_PREFIX, enumerate_ggml_gpu_devices
+
+    try:
+        devices = enumerate_ggml_gpu_devices(runtime_dir)
+        payload = {"ok": True, "devices": devices}
+        sys.stdout.write(f"{GGML_PROBE_JSON_PREFIX}{json.dumps(payload, ensure_ascii=False)}\n")
+        sys.stdout.flush()
+        return 0
+    except Exception as exc:
+        payload = {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
+        sys.stdout.write(f"{GGML_PROBE_JSON_PREFIX}{json.dumps(payload, ensure_ascii=False)}\n")
+        sys.stdout.flush()
+        return 1
+
+
 if __name__ == "__main__":
+    if len(sys.argv) >= 3 and sys.argv[1] == "--probe-devices":
+        raise SystemExit(run_device_probe_cli(Path(sys.argv[2])))
     raise SystemExit(run_worker_stdio_loop())

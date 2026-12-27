@@ -1164,3 +1164,46 @@ def test_web_api_job_subtitles_and_generation_id_contract(tmp_path: Path) -> Non
         asyncio.run(_scenario())
     finally:
         rt.shutdown()
+
+
+def test_web_api_model_requirements_reports_amd_vulkan_backend(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    from core import hub as hub_mod
+    from core.gpu import GpuDeviceInfo
+    import web.runtime as web_rt_mod
+
+    ws = WorkspacePaths(tmp_path / "web_amd_ws")
+    amd_8g = GpuDeviceInfo(
+        index=0,
+        name="AMD Radeon RX 7600",
+        total_mb=7949,
+        free_mb=6200,
+        used_mb=1749,
+        backend="vulkan",
+        vendor="amd",
+    )
+    monkeypatch.setattr(hub_mod, "probe_gpus", lambda _s=None: [amd_8g])
+    monkeypatch.setattr(web_rt_mod, "probe_gpus", lambda _s=None: [amd_8g])
+
+    app = create_app(paths=ws, start_background_probes=False)
+    app.state.runtime._closed = True
+
+    async def _scenario() -> None:
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://127.0.0.1:2233") as client:
+            resp = await client.get("/api/model-requirements?probe_cuda=true")
+            assert resp.status_code == 200
+            body = resp.json()
+            assert body["cuda"]["ok"] is True
+            assert body["cuda"]["backend"] == "vulkan"
+            assert body["cuda"]["device"] == "AMD Radeon RX 7600"
+            assert body["cuda"]["warning"] == ""
+            rt_item = next(it for it in body["items"] if it["id"] == "llama_cpp_runtime")
+            assert "Vulkan 推理运行库" in rt_item["label"]
+            assert rt_item["size_hint"] == "~37 MB"
+
+    try:
+        asyncio.run(_scenario())
+    finally:
+        app.state.runtime.shutdown()

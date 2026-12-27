@@ -1184,3 +1184,714 @@ def test_multitrack_audio_selection_prefers_japanese_main_track_and_maps_ffmpeg(
     assert wav_out.is_file()
     map_idx = captured_cmd.index("-map")
     assert captured_cmd[map_idx + 1] == "0:a:1"
+
+
+def test_amd_vulkan_gpu_discovery_dxgi_normalization_and_error_classification(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    from core import gpu as gpu_mod
+    from core.errors import classify_job_error
+    from core.settings import SettingsManager
+
+    gib = 1024 * 1024 * 1024
+    raw_dxgi = [
+        # Integrated Ryzen iGPU listed first
+        {
+            "name": "AMD Radeon(TM) Graphics",
+            "vendor_id": 0x1002,
+            "flags": 0,
+            "luid": (10, 0),
+            "dedicated_bytes": int(0.5 * gib),
+            "budget_bytes": int(0.45 * gib),
+            "current_usage_bytes": 32 * 1024 * 1024,
+        },
+        # Discrete AMD GPU listed twice with identical LUID (multi-output)
+        {
+            "name": "AMD Radeon RX 7800 XT",
+            "vendor_id": 0x1002,
+            "flags": 0,
+            "luid": (20, 0),
+            "dedicated_bytes": 16 * gib,
+            "budget_bytes": 15 * gib,
+            "current_usage_bytes": 512 * 1024 * 1024,
+        },
+        {
+            "name": "AMD Radeon RX 7800 XT",
+            "vendor_id": 0x1002,
+            "flags": 0,
+            "luid": (20, 0),
+            "dedicated_bytes": 16 * gib,
+            "budget_bytes": 15 * gib,
+            "current_usage_bytes": 512 * 1024 * 1024,
+        },
+        # Software render driver & zero-VRAM adapter must be filtered out
+        {
+            "name": "Microsoft Basic Render Driver",
+            "vendor_id": 0x1414,
+            "flags": 0x2,
+            "luid": (30, 0),
+            "dedicated_bytes": 0,
+            "budget_bytes": 8 * gib,
+            "current_usage_bytes": 0,
+        },
+        # Non-AMD discrete GPU (only visible when GPU_BACKEND=vulkan is forced)
+        {
+            "name": "Intel(R) Arc(TM) A770 Graphics",
+            "vendor_id": 0x8086,
+            "flags": 0,
+            "luid": (40, 0),
+            "dedicated_bytes": 16 * gib,
+            "budget_bytes": 14 * gib,
+            "current_usage_bytes": 0,
+        },
+    ]
+
+    normalized = gpu_mod._normalize_dxgi_adapters(raw_dxgi)
+    assert len(normalized) == 3
+    assert all(a["name"] != "Microsoft Basic Render Driver" for a in normalized)
+
+    monkeypatch.setattr(gpu_mod, "_enum_dxgi_hardware_adapters", lambda: normalized)
+    amd_devs = gpu_mod.probe_amd_gpus()
+    assert len(amd_devs) == 2
+    assert amd_devs[0].name == "AMD Radeon RX 7800 XT"
+    assert amd_devs[0].index == 0
+    assert amd_devs[0].total_mb == 16384
+    assert amd_devs[0].free_mb == 14848
+    assert amd_devs[0].backend == "vulkan" and amd_devs[0].vendor == "amd"
+    assert amd_devs[1].name == "AMD Radeon(TM) Graphics" and amd_devs[1].total_mb == 512
+
+    ws = WorkspacePaths(tmp_path / "gpu_sel_ws")
+    ws.ensure_runtime_dirs()
+    settings = SettingsManager(ws)
+    snap_auto = settings.current()
+
+    nv_card = gpu_mod.GpuDeviceInfo(index=0, name="RTX 4060 Ti", total_mb=8188, free_mb=7000, used_mb=1188)
+    monkeypatch.setattr(gpu_mod, "probe_nvidia_gpus", lambda: [nv_card])
+    assert gpu_mod.probe_gpus(snap_auto)[0].backend == "cuda"
+
+    # Without NVIDIA GPUs, auto falls back to AMD Vulkan.
+    monkeypatch.setattr(gpu_mod, "probe_nvidia_gpus", lambda: [])
+    auto_amd = gpu_mod.probe_gpus(snap_auto)
+    assert len(auto_amd) == 2 and auto_amd[0].name == "AMD Radeon RX 7800 XT"
+    assert gpu_mod.require_cuda_gpu(min_physical_vram_mb=4096, snapshot=snap_auto).name == "AMD Radeon RX 7800 XT"
+
+    # Forced cuda fails when no NVIDIA GPU is present even if AMD exists.
+    snap_cuda = snap_auto.with_overrides(GPU_BACKEND="cuda")
+    assert gpu_mod.probe_gpus(snap_cuda) == []
+    with pytest.raises(FatalCudaError, match="NVIDIA CUDA"):
+        gpu_mod.require_cuda_gpu(snapshot=snap_cuda)
+
+    # Forced vulkan allows AMD (first) and other discrete DXGI adapters.
+    snap_vk = snap_auto.with_overrides(GPU_BACKEND="vulkan")
+    vk_forced = gpu_mod.probe_gpus(snap_vk)
+    assert [d.name for d in vk_forced] == [
+        "AMD Radeon RX 7800 XT",
+        "AMD Radeon(TM) Graphics",
+        "Intel(R) Arc(TM) A770 Graphics",
+    ]
+
+    # Vulkan fatal errors map cleanly to OUT_OF_MEMORY / CUDA_ERROR.
+    oom_err = RuntimeError("ggml_vulkan: vk::Device::allocateMemory: ErrorOutOfDeviceMemory")
+    assert is_fatal_cuda_error(oom_err)
+    assert classify_job_error(oom_err)[0] == "OUT_OF_MEMORY"
+
+    lost_err = RuntimeError("ggml_vulkan: vk::Queue::submit: ErrorDeviceLost")
+    assert is_fatal_cuda_error(lost_err)
+    assert classify_job_error(lost_err)[0] == "CUDA_ERROR"
+
+
+def test_hub_vulkan_runtime_selection_legacy_cuda_compat_and_install(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    import io
+    import os
+    import zipfile
+
+    import httpx
+
+    from core import hub as hub_mod
+    from core.gpu import GpuDeviceInfo
+    from core.settings import SettingsManager
+
+    ws = WorkspacePaths(tmp_path / "hub_vk_ws")
+    ws.ensure_runtime_dirs()
+    settings = SettingsManager(ws)
+
+    # 1. Legacy CUDA install-meta.json (without `backend` key) stays ready for CUDA without re-download,
+    #    while Vulkan backend detects `backend_mismatch`.
+    rt_dir = ws.runtime_llama_dir
+    rt_dir.mkdir(parents=True, exist_ok=True)
+    server_name = "llama-server.exe" if os.name == "nt" else "llama-server"
+    (rt_dir / server_name).write_bytes(b"srv")
+    for dll in ("ggml.dll", "ggml-base.dll", "ggml-cuda.dll", "llama.dll", "cublas64_13.dll"):
+        (rt_dir / dll).write_bytes(b"dll")
+    (rt_dir / "install-meta.json").write_text(
+        json.dumps({"version": hub_mod.PINNED_LLAMACPP_VERSION, "tag": hub_mod.PINNED_LLAMACPP_ABI_TAG, "cudart_installed": True}),
+        encoding="utf-8",
+    )
+    assert hub_mod._runtime_missing_reason(rt_dir, backend="cuda", require_ggml_dlls=True) is None
+    if os.name == "nt":
+        assert hub_mod._runtime_missing_reason(rt_dir, backend="vulkan", require_ggml_dlls=True) == "backend_mismatch"
+
+    # 2. Strict discrete GPU filtering (single source of truth in core.gpu):
+    #    IGPU with 32 GiB shared RAM must NOT beat 16 GiB discrete AMD GPU,
+    #    and non-AMD discrete GPUs (e.g., Intel Arc) must be rejected when allow_non_amd_vulkan=False.
+    from core import gpu as gpu_mod
+
+    assert hub_mod.select_ggml_discrete_devices is gpu_mod.select_ggml_discrete_devices
+    assert hub_mod.runtime_spec_for_backend("cuda").display_name == "CUDA"
+    assert hub_mod.runtime_spec_for_backend("cuda").server_args == ()
+    assert hub_mod.runtime_spec_for_backend("vulkan").display_name == "Vulkan"
+    assert hub_mod.runtime_spec_for_backend("vulkan").server_args == ("-fa", "on", "-sm", "none")
+
+    raw_ggml_devs = [
+        {"name": "Vulkan0", "description": "AMD Radeon(TM) Graphics", "type": 3, "total_mb": 32768, "free_mb": 28000},
+        {"name": "Vulkan1", "description": "AMD Radeon RX 7800 XT", "type": 1, "total_mb": 16368, "free_mb": 14800},
+        {"name": "Vulkan2", "description": "Intel(R) Arc(TM) A770", "type": 1, "total_mb": 16384, "free_mb": 15000},
+    ]
+    sel_auto, primary_auto = gpu_mod.select_ggml_discrete_devices(
+        raw_ggml_devs, backend="vulkan", allow_non_amd_vulkan=False
+    )
+    assert [d["name"] for d in sel_auto] == ["Vulkan1"]
+    assert primary_auto == "Vulkan1"
+
+    gpu_info = gpu_mod.ggml_device_to_gpu_info(sel_auto[0], index=0)
+    assert gpu_info.runtime_name == "Vulkan1"
+    assert gpu_info.memory_kind == "dedicated"
+    assert gpu_info.backend == "vulkan" and gpu_info.vendor == "amd"
+    assert gpu_info.total_mb == 16368 and gpu_info.free_mb == 14800 and gpu_info.used_mb == 1568
+
+    # MOSS audio encoder reuses the exact same discrete selector (Intel Vulkan0 vs AMD Vulkan1).
+    import types
+    import asr.moss_ggml_engine as moss_mod
+
+    fake_libs = types.SimpleNamespace(
+        ggml_base=types.SimpleNamespace(
+            ggml_backend_dev_init=lambda dev, _p: f"backend:{dev}",
+            ggml_backend_get_default_buffer_type=lambda backend: f"buft:{backend}",
+        ),
+        ggml=types.SimpleNamespace(),
+    )
+    mixed_collected = [
+        (
+            {"name": "Vulkan0", "description": "Intel(R) Arc(TM) A770", "type": 1, "backend": "vulkan", "total_mb": 16384, "free_mb": 15000},
+            "dev_intel",
+        ),
+        (
+            {"name": "Vulkan1", "description": "AMD Radeon RX 7800 XT", "type": 1, "backend": "vulkan", "total_mb": 16368, "free_mb": 14800},
+            "dev_amd",
+        ),
+    ]
+    monkeypatch.setattr(moss_mod, "_collect_ggml_gpu_devices", lambda _libs: mixed_collected)
+    monkeypatch.setattr(moss_mod.MossAudioEncoderGgml, "_load_mmproj_weights", lambda self: None)
+    enc_auto = moss_mod.MossAudioEncoderGgml(fake_libs, tmp_path / "mmproj.gguf", allow_non_amd_vulkan=False)
+    assert enc_auto.device_name == "Vulkan1" and enc_auto.gpu_dev == "dev_amd"
+
+    monkeypatch.setattr(moss_mod, "_collect_ggml_gpu_devices", lambda _libs: [mixed_collected[0]])
+    with pytest.raises(RuntimeError, match="ggml GPU 设备不可用"):
+        moss_mod.MossAudioEncoderGgml(fake_libs, tmp_path / "mmproj.gguf", allow_non_amd_vulkan=False)
+    enc_forced = moss_mod.MossAudioEncoderGgml(fake_libs, tmp_path / "mmproj.gguf", allow_non_amd_vulkan=True)
+    assert enc_forced.device_name == "Vulkan0" and enc_forced.gpu_dev == "dev_intel"
+
+    # Model updater default trial-load forwards `allow_non_amd_vulkan` according to `GPU_BACKEND`.
+    from core import model_updater as mu_mod
+
+    seen_trial_flags: list[bool] = []
+
+    class _FakeTrialEngine:
+        def __init__(self, **kw: Any) -> None:
+            seen_trial_flags.append(bool(kw.get("allow_non_amd_vulkan", False)))
+
+        def close(self) -> None:
+            return None
+
+    monkeypatch.setattr(moss_mod, "MossGgmlEngine", _FakeTrialEngine)
+    upd_mgr = mu_mod.AsrModelUpdateManager(ws, settings)
+    upd_mgr._default_trial_load(rt_dir, tmp_path / "m.gguf", tmp_path / "mmproj.gguf")
+    settings.save({"GPU_BACKEND": "vulkan"})
+    upd_mgr._default_trial_load(rt_dir, tmp_path / "m.gguf", tmp_path / "mmproj.gguf")
+    settings.save({"GPU_BACKEND": "auto"})
+    assert seen_trial_flags == [False, True]
+
+    intel_only = [raw_ggml_devs[2]]
+    assert hub_mod.select_ggml_discrete_devices(intel_only, backend="vulkan", allow_non_amd_vulkan=False) == ([], "")
+    sel_forced, primary_forced = hub_mod.select_ggml_discrete_devices(
+        intel_only, backend="vulkan", allow_non_amd_vulkan=True
+    )
+    assert [d["name"] for d in sel_forced] == ["Vulkan2"] and primary_forced == "Vulkan2"
+
+    # IGPU-only system yields zero discrete GPUs.
+    assert hub_mod.select_ggml_discrete_devices([raw_ggml_devs[0]], backend="vulkan", allow_non_amd_vulkan=True) == ([], "")
+
+    # Text line parser also strictly rejects Intel-only output in auto mode.
+    assert hub_mod.parse_llama_device_lines(
+        ["  Vulkan0: Intel(R) Arc(TM) A770 (16384 MiB, 14000 MiB free)"],
+        backend="vulkan",
+        allow_non_amd_vulkan=False,
+    ) == ([], "")
+
+    # Non-zero exit code from either `--list-devices` or subprocess ggml probe must fail loudly even with stdout.
+    import subprocess as sp_mod
+
+    orig_run = hub_mod.subprocess.run
+    monkeypatch.setattr(
+        hub_mod.subprocess,
+        "run",
+        lambda cmd, **_kw: sp_mod.CompletedProcess(
+            cmd,
+            1,
+            stdout=(
+                "  Vulkan0: AMD Radeon RX 7800 XT (16368 MiB, 14800 MiB free)\n"
+                f'{hub_mod.GGML_PROBE_JSON_PREFIX}{{"ok": true, "devices": []}}\n'
+            ),
+            stderr="crash",
+        ),
+    )
+    with pytest.raises(FatalCudaError, match="异常退出"):
+        hub_mod.probe_llama_gpu_devices(rt_dir / server_name, backend="vulkan")
+    with pytest.raises(FatalCudaError, match="异常退出"):
+        hub_mod.probe_ggml_discrete_gpus(rt_dir, backend="vulkan")
+    monkeypatch.setattr(hub_mod.subprocess, "run", orig_run)
+
+    # 3. Full mocked Vulkan install downloads only the single Vulkan zip (no cudart), probes discrete GPUs,
+    #    and writes backend metadata without persisting stale `primary_device`.
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr(server_name, b"vk-server")
+        for dll in ("ggml.dll", "ggml-base.dll", "ggml-vulkan.dll", "llama.dll"):
+            zf.writestr(dll, b"vk-dll")
+    vk_zip_bytes = buf.getvalue()
+    vk_zip_sha = hashlib.sha256(vk_zip_bytes).hexdigest()
+
+    fake_vk_spec = hub_mod.PinnedRuntimeSpec(
+        version=hub_mod.PINNED_LLAMACPP_VERSION,
+        tag=hub_mod.PINNED_LLAMACPP_ABI_TAG,
+        archive_name="llama-b12977-bin-win-vulkan-x64.zip",
+        archive_url="https://mock.local/llama-b12977-bin-win-vulkan-x64.zip",
+        archive_sha256=vk_zip_sha,
+        cudart_name="",
+        cudart_url="",
+        cudart_sha256="",
+        backend="vulkan",
+        required_backend_dll=hub_mod.REQUIRED_VULKAN_DLL,
+        size_hint="~37 MB",
+    )
+    monkeypatch.setattr(hub_mod, "PINNED_VULKAN_RUNTIME", fake_vk_spec)
+
+    amd_gpu = GpuDeviceInfo(
+        index=0,
+        name="AMD Radeon RX 7800 XT",
+        total_mb=16368,
+        free_mb=14800,
+        used_mb=1568,
+        backend="vulkan",
+        vendor="amd",
+    )
+    monkeypatch.setattr(hub_mod, "probe_gpus", lambda _snap=None: [amd_gpu])
+
+    downloaded_urls: list[str] = []
+
+    def _mock_handler(req: httpx.Request) -> httpx.Response:
+        downloaded_urls.append(str(req.url))
+        if str(req.url) == fake_vk_spec.archive_url:
+            return httpx.Response(200, content=vk_zip_bytes, headers={"Content-Length": str(len(vk_zip_bytes))})
+        return httpx.Response(404)
+
+    monkeypatch.setattr(
+        hub_mod,
+        "build_sync_http_client",
+        lambda *_a, **_kw: httpx.Client(transport=httpx.MockTransport(_mock_handler)),
+    )
+    monkeypatch.setattr(
+        hub_mod,
+        "probe_ggml_discrete_gpus",
+        lambda _rt_dir, **_kw: (sel_auto, primary_auto),
+    )
+
+    snap = settings.current()
+    installed_dir = hub_mod.ensure_llama_runtime(ws, snap, require_ggml_dlls=True)
+    assert installed_dir == rt_dir
+    assert downloaded_urls == [fake_vk_spec.archive_url]
+    meta = json.loads((rt_dir / "install-meta.json").read_text(encoding="utf-8"))
+    assert meta["backend"] == "vulkan"
+    assert "primary_device" not in meta
+    assert meta["devices"] == ["Vulkan1: AMD Radeon RX 7800 XT (16368 MiB, 14800 MiB free)"]
+    assert meta["cudart_installed"] is False
+    assert hub_mod.check_llama_runtime_ready(ws, snap) == (True, None)
+
+
+def test_download_progress_logger_xet_dual_progress_throttle_retry_cancel_and_bg_wait(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    import logging
+    import threading
+    import types
+
+    import httpx
+    from huggingface_hub.utils._xet_progress_reporting import XetDownloadProgressReporter
+
+    from core import hub as hub_mod
+    from core import model_updater as mu_mod
+    from core.errors import AppError, JobCancelledError
+    from core.settings import SettingsManager
+
+    # 1. Throttling rules: >= 5% step, >= 1s min interval, <= 30s slow heartbeat, no duplicate on idle.
+    clock_now = [100.0]
+    logs: list[str] = []
+    mib = 1024 * 1024
+    total_100 = 100 * mib
+    pl = hub_mod.DownloadProgressLogger("本地翻译模型", logs.append, total_bytes=total_100, clock=lambda: clock_now[0])
+    pl.emit_start(total_100)
+    assert len(logs) == 1 and "100 MiB" in logs[0]
+
+    # < 1s min interval suppresses even a 10% jump.
+    clock_now[0] = 100.5
+    pl.update(done_bytes=10 * mib, total_bytes=total_100)
+    assert len(logs) == 1
+
+    # >= 1s and >= 5% emits progress with percentage, size, and speed.
+    clock_now[0] = 102.0
+    pl.update(done_bytes=20 * mib, total_bytes=total_100)
+    assert len(logs) == 2 and "20%" in logs[-1] and "20 MiB / 100 MiB" in logs[-1] and "MiB/s" in logs[-1]
+
+    # < 5% jump within < 30s is suppressed.
+    clock_now[0] = 110.0
+    pl.update(done_bytes=22 * mib, total_bytes=total_100)
+    assert len(logs) == 2
+
+    # Slow download: after >= 30s with new bytes, emits heartbeat.
+    clock_now[0] = 133.0
+    pl.update(done_bytes=23 * mib, total_bytes=total_100)
+    assert len(logs) == 3 and "23%" in logs[-1]
+
+    # No new bytes after another 40s must NOT emit duplicate line.
+    clock_now[0] = 175.0
+    pl.update(done_bytes=23 * mib, total_bytes=total_100)
+    assert len(logs) == 3
+
+    # Near-completion (99.6%) must floor to 99%, never rounding up to 100% before completion/verification.
+    clock_now[0] = 177.0
+    pl.update(done_bytes=996 * 1024 * 1024, total_bytes=1000 * 1024 * 1024)
+    assert "99%" in logs[-1] and "100%" not in logs[-1]
+
+    # 2. Unknown total size + resume baseline.
+    unk_logs: list[str] = []
+    clock_now[0] = 200.0
+    unk = hub_mod.DownloadProgressLogger("测试权重", unk_logs.append, clock=lambda: clock_now[0])
+    unk.emit_start(0)
+    clock_now[0] = 231.0
+    unk.update(done_bytes=12 * mib, total_bytes=0)
+    assert len(unk_logs) == 2 and "已下载 12 MiB" in unk_logs[-1]
+
+    # 3. Real `XetDownloadProgressReporter` dual-progress sequence:
+    #    transfer 30/100 -> bytes 50/100 + transfer 37/100 -> bytes 100/100 -> transfer 65/100
+    #    must report 50% from file reconstruction, speed from network transfer, and never drop to 65%.
+    xet_logs: list[str] = []
+    clock_now[0] = 300.0
+    xet_pl = hub_mod.DownloadProgressLogger("本地翻译模型", xet_logs.append, clock=lambda: clock_now[0])
+    tqdm_cls = hub_mod._make_hf_progress_tqdm_class(xet_pl)
+    with XetDownloadProgressReporter(
+        reconstruction_desc="model: reconstructing",
+        transfer_desc="model: downloading",
+        total=total_100,
+        log_level=logging.INFO,
+        name="test.xet",
+        tqdm_class=tqdm_cls,
+    ) as reporter:
+        assert reporter._aggregated is True
+        clock_now[0] = 302.0
+        reporter.update_progress(
+            types.SimpleNamespace(
+                total_bytes=total_100,
+                total_bytes_completed=0,
+                total_bytes_completion_rate=0.0,
+                total_transfer_bytes_completed=30 * mib,
+                total_transfer_bytes_completion_rate=15.0 * mib,
+            )
+        )
+        clock_now[0] = 304.0
+        reporter.update_progress(
+            types.SimpleNamespace(
+                total_bytes=total_100,
+                total_bytes_completed=50 * mib,
+                total_bytes_completion_rate=25.0 * mib,
+                total_transfer_bytes_completed=37 * mib,
+                total_transfer_bytes_completion_rate=10.0 * mib,
+            )
+        )
+        clock_now[0] = 306.0
+        reporter.update_progress(
+            types.SimpleNamespace(
+                total_bytes=total_100,
+                total_bytes_completed=100 * mib,
+                total_bytes_completion_rate=25.0 * mib,
+                total_transfer_bytes_completed=37 * mib,
+                total_transfer_bytes_completion_rate=0.0,
+            )
+        )
+        clock_now[0] = 308.0
+        reporter.update_progress(
+            types.SimpleNamespace(
+                total_bytes=total_100,
+                total_bytes_completed=100 * mib,
+                total_bytes_completion_rate=0.0,
+                total_transfer_bytes_completed=65 * mib,
+                total_transfer_bytes_completion_rate=14.0 * mib,
+            )
+        )
+    xet_pl.emit_done(verified=False)
+    assert xet_logs[0].startswith("正在下载本地翻译模型")
+    assert any("50%" in line and "50 MiB / 100 MiB" in line for line in xet_logs)
+    assert not any("65%" in line for line in xet_logs)
+    assert xet_logs[-1] == "本地翻译模型下载完成"
+
+    # Simultaneous first-tick Xet reconstruction (50 MiB) + smaller transfer (10 MiB) at t=2s:
+    # must NOT display inflated 25.0 MiB/s reconstruction speed before transfer bytes arrive.
+    sim_logs: list[str] = []
+    clock_now[0] = 350.0
+    sim_pl = hub_mod.DownloadProgressLogger("本地翻译模型", sim_logs.append, clock=lambda: clock_now[0])
+    sim_cls = hub_mod._make_hf_progress_tqdm_class(sim_pl)
+    with XetDownloadProgressReporter(
+        reconstruction_desc="model: reconstructing",
+        transfer_desc="model: downloading",
+        total=total_100,
+        log_level=logging.INFO,
+        name="test.xet.sim",
+        tqdm_class=sim_cls,
+    ) as sim_rep:
+        clock_now[0] = 352.0
+        sim_rep.update_progress(
+            types.SimpleNamespace(
+                total_bytes=total_100,
+                total_bytes_completed=50 * mib,
+                total_bytes_completion_rate=25.0 * mib,
+                total_transfer_bytes_completed=10 * mib,
+                total_transfer_bytes_completion_rate=5.0 * mib,
+            )
+        )
+        clock_now[0] = 354.0
+        sim_rep.update_progress(
+            types.SimpleNamespace(
+                total_bytes=total_100,
+                total_bytes_completed=60 * mib,
+                total_bytes_completion_rate=5.0 * mib,
+                total_transfer_bytes_completed=20 * mib,
+                total_transfer_bytes_completion_rate=5.0 * mib,
+            )
+        )
+    assert any("50%" in line and "MiB/s" not in line for line in sim_logs)
+    assert any("60%" in line and "2.5 MiB/s" in line for line in sim_logs)
+    assert not any("25.0 MiB/s" in line for line in sim_logs)
+
+    # HTTP retry rewind via tqdm negative update emits a single retry line without backwards percentages.
+    rw_logs: list[str] = []
+    clock_now[0] = 400.0
+    rw_pl = hub_mod.DownloadProgressLogger("本地翻译模型", rw_logs.append, clock=lambda: clock_now[0])
+    rw_cls = hub_mod._make_hf_progress_tqdm_class(rw_pl)
+    bar = rw_cls(total=total_100, initial=0)
+    clock_now[0] = 402.0
+    bar.update(40 * mib)
+    bar.update_transfer(40 * mib)
+    bar.update(-40 * mib)
+    bar.update_transfer(-40 * mib)
+    assert sum("正在重试" in line for line in rw_logs) == 1
+
+    # 4. Cache hit in `resolve_gguf_files` produces ZERO download logs.
+    ws = WorkspacePaths(tmp_path / "prog_ws")
+    ws.ensure_runtime_dirs()
+    snap = SettingsManager(ws).current()
+    cached_dir = ws.models_dir / hub_mod.repo_dir_slug("org/repo")
+    cached_dir.mkdir(parents=True, exist_ok=True)
+    (cached_dir / "model.gguf").write_bytes(b"cached-gguf")
+    cache_logs: list[str] = []
+    out_cached = hub_mod.resolve_gguf_files(
+        ws,
+        snap,
+        "org/repo",
+        ("model.gguf",),
+        file_labels=("本地翻译模型",),
+        on_status=cache_logs.append,
+    )
+    assert out_cached == [(cached_dir / "model.gguf").resolve()]
+    assert cache_logs == []
+
+    # Active download in `resolve_gguf_files` passes `tqdm_class` to `hf_hub_download`, reports completion,
+    # and respects `cancel_event` immediately after download without falsely reporting completion.
+    import huggingface_hub as hf_hub_mod
+
+    dl_logs: list[str] = []
+    dl_file = tmp_path / "downloaded-hymt.gguf"
+    dl_file.write_bytes(b"GGUF-DATA")
+
+    def _fake_hf_dl(**kw: Any) -> str:
+        tcls = kw["tqdm_class"]
+        with tcls(total=total_100, initial=0) as bar:
+            bar.update(total_100)
+        return str(dl_file)
+
+    monkeypatch.setattr(hf_hub_mod, "hf_hub_download", _fake_hf_dl)
+    out_dl = hub_mod.resolve_gguf_files(
+        ws,
+        snap,
+        "org/new-repo",
+        ("hymt.gguf",),
+        file_labels=("本地翻译模型",),
+        on_status=dl_logs.append,
+    )
+    assert out_dl == [dl_file.resolve()]
+    assert dl_logs[0].startswith("正在下载本地翻译模型")
+    assert dl_logs[-1] == "本地翻译模型下载完成"
+
+    cancel_after_ev = threading.Event()
+    cancel_after_logs: list[str] = []
+
+    def _fake_hf_dl_cancel(**kw: Any) -> str:
+        tcls = kw["tqdm_class"]
+        with tcls(total=total_100, initial=0) as bar:
+            cancel_after_ev.set()
+            bar.update(10 * mib)
+        return str(dl_file)
+
+    monkeypatch.setattr(hf_hub_mod, "hf_hub_download", _fake_hf_dl_cancel)
+    with pytest.raises(JobCancelledError):
+        hub_mod.resolve_gguf_files(
+            ws,
+            snap,
+            "org/cancel-repo",
+            ("hymt.gguf",),
+            file_labels=("本地翻译模型",),
+            cancel_event=cancel_after_ev,
+            on_status=cancel_after_logs.append,
+        )
+    assert not any("下载完成" in line for line in cancel_after_logs)
+
+    # 5. `stream_download_verified`: retry emits on_retry and succeeds with verified done;
+    #    hash mismatch and cancellation never report completion and cancellation never retries.
+    payload = b"hello-verified-payload"
+    payload_sha = hashlib.sha256(payload).hexdigest()
+    attempts_seen = [0]
+
+    def _retry_handler(_req: httpx.Request) -> httpx.Response:
+        attempts_seen[0] += 1
+        if attempts_seen[0] == 1:
+            return httpx.Response(503)
+        return httpx.Response(200, content=payload, headers={"Content-Length": str(len(payload))})
+
+    monkeypatch.setattr(hub_mod.time, "sleep", lambda _s: None)
+    retry_logs: list[str] = []
+    with httpx.Client(transport=httpx.MockTransport(_retry_handler)) as client:
+        hub_mod._download_verified_zip(
+            client,
+            "https://mock.local/runtime.zip",
+            tmp_path / "rt.zip",
+            payload_sha,
+            label="Vulkan 推理引擎",
+            on_status=retry_logs.append,
+        )
+    assert attempts_seen[0] == 2
+    assert any("正在重试（第 2/3 次）" in line for line in retry_logs)
+    assert retry_logs[-1] == "Vulkan 推理引擎下载完成，校验通过"
+
+    bad_logs: list[str] = []
+    with httpx.Client(
+        transport=httpx.MockTransport(lambda _r: httpx.Response(200, content=b"corrupt"))
+    ) as client:
+        with pytest.raises(AppError) as exc_info:
+            hub_mod._download_verified_zip(
+                client,
+                "https://mock.local/bad.zip",
+                tmp_path / "bad.zip",
+                payload_sha,
+                label="Vulkan 推理引擎",
+                on_status=bad_logs.append,
+            )
+    assert "SHA-256 校验不匹配" in str(exc_info.value)
+    assert not any("下载完成" in line for line in bad_logs)
+
+    cancel_ev = threading.Event()
+    cancel_ev.set()
+    cancel_logs: list[str] = []
+    cancel_hits = [0]
+
+    def _never_called(_r: httpx.Request) -> httpx.Response:
+        cancel_hits[0] += 1
+        return httpx.Response(200, content=payload)
+
+    with httpx.Client(transport=httpx.MockTransport(_never_called)) as client:
+        with pytest.raises(JobCancelledError):
+            hub_mod._download_verified_zip(
+                client,
+                "https://mock.local/cancel.zip",
+                tmp_path / "cancel.zip",
+                payload_sha,
+                label="Vulkan 推理引擎",
+                cancel_event=cancel_ev,
+                on_status=cancel_logs.append,
+            )
+    assert cancel_hits[0] == 0
+    assert not any("正在重试" in line or "下载完成" in line for line in cancel_logs)
+
+    # 6. `ensure_asr_model_pair` logs per-file start & verified completion without touching modal `on_progress`.
+    asr_m = b"moss-main-bytes"
+    asr_p = b"moss-proj-bytes"
+    fake_spec = mu_mod.AsrModelTargetSpec(
+        repo=mu_mod.DEFAULT_ASR_MODEL_REPO,
+        revision="a" * 40,
+        model_file=mu_mod.DEFAULT_ASR_MODEL_FILE,
+        mmproj_file=mu_mod.DEFAULT_ASR_MMPROJ_FILE,
+        model_sha256=hashlib.sha256(asr_m).hexdigest(),
+        mmproj_sha256=hashlib.sha256(asr_p).hexdigest(),
+        model_bytes=len(asr_m),
+        mmproj_bytes=len(asr_p),
+        source="bundled",
+    )
+    monkeypatch.setattr(mu_mod, "get_bundled_asr_spec", lambda: fake_spec)
+
+    def _asr_http(req: httpx.Request) -> httpx.Response:
+        body = asr_m if req.url.path.endswith(f"/{mu_mod.DEFAULT_ASR_MODEL_FILE}") else asr_p
+        return httpx.Response(200, content=body, headers={"Content-Length": str(len(body))})
+
+    monkeypatch.setattr(
+        mu_mod,
+        "build_sync_http_client",
+        lambda *_a, **_kw: httpx.Client(transport=httpx.MockTransport(_asr_http)),
+    )
+    asr_logs: list[str] = []
+    mu_mod.ensure_asr_model_pair(ws, snap, on_status=asr_logs.append)
+    assert any("正在下载语音识别模型" in line for line in asr_logs)
+    assert any("语音识别模型下载完成，校验通过" == line for line in asr_logs)
+    assert any("正在下载音频投影模型" in line for line in asr_logs)
+    assert any("音频投影模型下载完成，校验通过" == line for line in asr_logs)
+
+    # 7. Background prefetch lock wait in `ensure_llama_runtime` emits the waiting message exactly once.
+    bg_logs: list[str] = []
+    bg_seen = threading.Event()
+    rt_dir = ws.runtime_llama_dir
+    rt_dir.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setattr(hub_mod, "_runtime_missing_reason", lambda *_a, **_kw: None)
+    monkeypatch.setattr(hub_mod, "select_runtime_spec", lambda *_a, **_kw: (hub_mod.PINNED_VULKAN_RUNTIME, []))
+
+    with hub_mod._RUNTIME_LOCK:
+        hub_mod._RUNTIME_INSTALLING = True
+
+    def _on_bg_status(msg: str) -> None:
+        bg_logs.append(msg)
+        bg_seen.set()
+
+    def _release_once_waiting() -> None:
+        bg_seen.wait(timeout=2.0)
+        with hub_mod._RUNTIME_LOCK:
+            hub_mod._RUNTIME_INSTALLING = False
+            hub_mod._RUNTIME_LOCK.notify_all()
+
+    t_rel = threading.Thread(target=_release_once_waiting, daemon=True)
+    t_rel.start()
+    try:
+        got_dir = hub_mod.ensure_llama_runtime(ws, snap, on_status=_on_bg_status)
+        assert got_dir == rt_dir
+    finally:
+        with hub_mod._RUNTIME_LOCK:
+            hub_mod._RUNTIME_INSTALLING = False
+            hub_mod._RUNTIME_LOCK.notify_all()
+        t_rel.join(timeout=2.0)
+    assert bg_logs == ["本地 Vulkan 推理运行库正在后台下载，等待准备完成..."]

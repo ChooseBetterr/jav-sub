@@ -7,7 +7,13 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from core.errors import FatalCudaError
-from core.gpu import probe_nvidia_gpus
+from core.gpu import (
+    GpuDeviceInfo,
+    probe_amd_gpus,
+    probe_nvidia_gpus,
+    probe_vulkan_gpus,
+    resolve_gpu_backend_preference,
+)
 from core.settings import ConfigSnapshot
 
 _GGUF_MAGIC = b"GGUF"
@@ -133,18 +139,36 @@ def estimate_vram_mib(geom: GgufGeometry, parallel: int, ctx_per_slot: int) -> f
     return round(geom.weights_mib + kv_mib + overhead, 1)
 
 
-def plan_llama_vram(gguf_path: Path, snapshot: ConfigSnapshot) -> LlamaVramPlan:
+def _probe_planner_gpus(snapshot: ConfigSnapshot) -> list[GpuDeviceInfo]:
+    pref = resolve_gpu_backend_preference(snapshot)
+    if pref == "cuda":
+        return probe_nvidia_gpus()
+    if pref == "vulkan":
+        return probe_vulkan_gpus(include_non_amd=True)
+    nv = probe_nvidia_gpus()
+    return nv if nv else probe_amd_gpus()
+
+
+def plan_llama_vram(
+    gguf_path: Path,
+    snapshot: ConfigSnapshot,
+    *,
+    device: GpuDeviceInfo | None = None,
+) -> LlamaVramPlan:
     geom = inspect_gguf_geometry(gguf_path)
     cfg_ctx = snapshot.get("LLAMACPP_CTX_SIZE", "auto")
     cfg_par = snapshot.get("LLAMACPP_PARALLEL", "auto")
     batch_size = int(snapshot.get("LLAMACPP_TRANSLATION_BATCH_SIZE", 12))
 
-    gpus = probe_nvidia_gpus()
-    if not gpus:
-        raise FatalCudaError(
-            "未检测到可用的 NVIDIA CUDA 显卡，无法启动本地翻译服务。"
-        )
-    gpu = gpus[0]
+    if device is not None:
+        gpu = device
+    else:
+        gpus = _probe_planner_gpus(snapshot)
+        if not gpus:
+            raise FatalCudaError(
+                "未检测到可用的 NVIDIA (CUDA) 或 AMD (Vulkan) 独立显卡，无法启动本地翻译服务。"
+            )
+        gpu = gpus[0]
 
     if isinstance(cfg_ctx, int) and isinstance(cfg_par, int):
         est = estimate_vram_mib(geom, cfg_par, cfg_ctx)
@@ -160,7 +184,12 @@ def plan_llama_vram(gguf_path: Path, snapshot: ConfigSnapshot) -> LlamaVramPlan:
         if isinstance(cfg_ctx, int)
         else (_DEFAULT_LOCAL_CTX_SINGLE if batch_size <= 1 else _DEFAULT_LOCAL_CTX_BATCH)
     )
-    free_budget = float(gpu.free_mb) - max(_MIN_FREE_RESERVE_MIB, gpu.total_mb * 0.06)
+    is_vulkan = gpu.backend == "vulkan"
+    if is_vulkan:
+        free_budget = float(gpu.free_mb)
+    else:
+        free_budget = float(gpu.free_mb) - max(_MIN_FREE_RESERVE_MIB, gpu.total_mb * 0.06)
+    admissible_free = float(gpu.free_mb)
     total_budget = float(gpu.total_mb) - max(_MIN_TOTAL_RESERVE_MIB, gpu.total_mb * 0.12)
     effective_budget = min(free_budget, total_budget)
 
@@ -175,7 +204,7 @@ def plan_llama_vram(gguf_path: Path, snapshot: ConfigSnapshot) -> LlamaVramPlan:
         par = max(1, min(_MAX_AUTO_PARALLEL, raw_par))
 
     needed = estimate_vram_mib(geom, par, ctx_s)
-    if float(gpu.free_mb) < needed - 128.0:
+    if admissible_free < needed - 128.0:
         raise FatalCudaError(
             f"显卡当前可用显存不足以运行本地 Hy-MT3-7B 模型（可用 {gpu.free_mb} MiB，最低需约 {needed:.0f} MiB），"
             "请关闭其他占用显存的程序，或改用 API 翻译 / 仅日文模式。"

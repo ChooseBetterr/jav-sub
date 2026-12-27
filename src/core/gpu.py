@@ -1,8 +1,9 @@
-"""NVIDIA GPU discovery, VRAM admission, and exclusive ASR/LLM device arbitration."""
+"""GPU discovery (NVIDIA CUDA / AMD Vulkan), VRAM admission, and exclusive ASR/LLM arbitration."""
 
 from __future__ import annotations
 
 import contextlib
+import ctypes
 import logging
 import os
 import shutil
@@ -19,6 +20,17 @@ from core.paths import no_window_kwargs as _no_window_kwargs
 logger = logging.getLogger(__name__)
 
 _NVSMI_FALLBACK_WIN = Path(r"C:\Program Files\NVIDIA Corporation\NVSMI\nvidia-smi.exe")
+_DXGI_ADAPTER_FLAG_SOFTWARE = 0x2
+_DXGI_VENDOR_AMD = 0x1002
+_DXGI_VENDOR_NVIDIA = 0x10DE
+_DXGI_VENDOR_INTEL = 0x8086
+_DXGI_VENDOR_MICROSOFT = 0x1414
+_DXGI_VENDOR_MAP: dict[int, str] = {
+    _DXGI_VENDOR_AMD: "amd",
+    _DXGI_VENDOR_NVIDIA: "nvidia",
+    _DXGI_VENDOR_INTEL: "intel",
+}
+GGML_BACKEND_DEVICE_TYPE_GPU = 1
 
 
 @dataclass(frozen=True)
@@ -29,6 +41,10 @@ class GpuDeviceInfo:
     free_mb: int
     used_mb: int
     driver_version: str = ""
+    backend: str = "cuda"
+    vendor: str = "nvidia"
+    runtime_name: str = ""
+    memory_kind: str = "dedicated"
 
 
 def find_nvidia_smi() -> str | None:
@@ -113,15 +129,383 @@ def probe_nvidia_gpus() -> list[GpuDeviceInfo]:
     return all_gpus
 
 
-def require_cuda_gpu(*, gpu_index: int = 0, min_physical_vram_mb: int = 4096) -> GpuDeviceInfo:
-    gpus = probe_nvidia_gpus()
+def _normalize_dxgi_adapters(raw_records: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Filter software adapters, deduplicate physical LUIDs, and convert DXGI byte counts to MiB."""
+    seen_luids: set[tuple[int, int]] = set()
+    adapters: list[dict[str, Any]] = []
+    for rec in raw_records:
+        flags = int(rec.get("flags", 0) or 0)
+        vendor_id = int(rec.get("vendor_id", 0) or 0)
+        if (flags & _DXGI_ADAPTER_FLAG_SOFTWARE) != 0 or vendor_id == _DXGI_VENDOR_MICROSOFT:
+            continue
+        raw_luid = rec.get("luid")
+        if isinstance(raw_luid, tuple) and len(raw_luid) == 2:
+            luid = (int(raw_luid[0]), int(raw_luid[1]))
+            if luid in seen_luids:
+                continue
+            seen_luids.add(luid)
+        dedicated_bytes = max(0, int(rec.get("dedicated_bytes", 0) or 0))
+        total_mb = dedicated_bytes // (1024 * 1024)
+        if total_mb <= 0:
+            continue
+        budget_bytes = max(0, int(rec.get("budget_bytes", 0) or 0))
+        current_usage_bytes = max(0, int(rec.get("current_usage_bytes", 0) or 0))
+        if budget_bytes > 0:
+            budget_mb = min(total_mb, budget_bytes // (1024 * 1024))
+            cur_used_mb = current_usage_bytes // (1024 * 1024)
+            free_mb = max(0, budget_mb - cur_used_mb)
+            used_mb = max(0, total_mb - free_mb)
+        else:
+            free_mb = total_mb
+            used_mb = 0
+        vendor = _DXGI_VENDOR_MAP.get(vendor_id, f"0x{vendor_id:04x}")
+        name = str(rec.get("name") or "").strip() or f"GPU ({vendor})"
+        adapters.append(
+            {
+                "name": name,
+                "vendor_id": vendor_id,
+                "vendor": vendor,
+                "total_mb": total_mb,
+                "free_mb": free_mb,
+                "used_mb": used_mb,
+            }
+        )
+    return adapters
+
+
+def _enum_dxgi_hardware_adapters() -> list[dict[str, Any]]:
+    """Enumerate Windows hardware display adapters via `dxgi.dll` without loading workspace DLLs."""
+    if os.name != "nt":
+        return []
+    try:
+        from ctypes import wintypes
+
+        class _GUID(ctypes.Structure):
+            _fields_ = [
+                ("Data1", ctypes.c_uint32),
+                ("Data2", ctypes.c_uint16),
+                ("Data3", ctypes.c_uint16),
+                ("Data4", ctypes.c_ubyte * 8),
+            ]
+
+        class _LUID(ctypes.Structure):
+            _fields_ = [
+                ("LowPart", wintypes.DWORD),
+                ("HighPart", wintypes.LONG),
+            ]
+
+        class _DXGI_ADAPTER_DESC1(ctypes.Structure):
+            _fields_ = [
+                ("Description", ctypes.c_wchar * 128),
+                ("VendorId", ctypes.c_uint),
+                ("DeviceId", ctypes.c_uint),
+                ("SubSysId", ctypes.c_uint),
+                ("Revision", ctypes.c_uint),
+                ("DedicatedVideoMemory", ctypes.c_size_t),
+                ("DedicatedSystemMemory", ctypes.c_size_t),
+                ("SharedSystemMemory", ctypes.c_size_t),
+                ("AdapterLuid", _LUID),
+                ("Flags", ctypes.c_uint),
+            ]
+
+        class _DXGI_QUERY_VIDEO_MEMORY_INFO(ctypes.Structure):
+            _fields_ = [
+                ("Budget", ctypes.c_uint64),
+                ("CurrentUsage", ctypes.c_uint64),
+                ("AvailableForReservation", ctypes.c_uint64),
+                ("CurrentReservation", ctypes.c_uint64),
+            ]
+
+        iid_factory1 = _GUID(
+            0x770AAE78,
+            0xF26F,
+            0x4DBA,
+            (ctypes.c_ubyte * 8)(0xA8, 0x29, 0x25, 0x3C, 0x83, 0xD1, 0xB3, 0x87),
+        )
+        iid_adapter3 = _GUID(
+            0x645967A4,
+            0x1392,
+            0x4310,
+            (ctypes.c_ubyte * 8)(0xA7, 0x98, 0x80, 0x53, 0xCE, 0x3E, 0x93, 0xFD),
+        )
+
+        dxgi = ctypes.WinDLL("dxgi")
+        dxgi.CreateDXGIFactory1.argtypes = [ctypes.POINTER(_GUID), ctypes.POINTER(ctypes.c_void_p)]
+        dxgi.CreateDXGIFactory1.restype = ctypes.c_long
+
+        factory = ctypes.c_void_p(0)
+        hr = dxgi.CreateDXGIFactory1(ctypes.byref(iid_factory1), ctypes.byref(factory))
+        if hr != 0 or not factory.value:
+            return []
+
+        raw_records: list[dict[str, Any]] = []
+        f_vtbl = ctypes.cast(
+            ctypes.cast(factory, ctypes.POINTER(ctypes.c_void_p))[0],
+            ctypes.POINTER(ctypes.c_void_p),
+        )
+        enum_adapters1 = ctypes.WINFUNCTYPE(
+            ctypes.c_long, ctypes.c_void_p, ctypes.c_uint, ctypes.POINTER(ctypes.c_void_p)
+        )(f_vtbl[12])
+        factory_release = ctypes.WINFUNCTYPE(ctypes.c_ulong, ctypes.c_void_p)(f_vtbl[2])
+
+        try:
+            idx = 0
+            while True:
+                adapter = ctypes.c_void_p(0)
+                if enum_adapters1(factory, idx, ctypes.byref(adapter)) != 0 or not adapter.value:
+                    break
+                a_vtbl = ctypes.cast(
+                    ctypes.cast(adapter, ctypes.POINTER(ctypes.c_void_p))[0],
+                    ctypes.POINTER(ctypes.c_void_p),
+                )
+                query_interface = ctypes.WINFUNCTYPE(
+                    ctypes.c_long,
+                    ctypes.c_void_p,
+                    ctypes.POINTER(_GUID),
+                    ctypes.POINTER(ctypes.c_void_p),
+                )(a_vtbl[0])
+                adapter_release = ctypes.WINFUNCTYPE(ctypes.c_ulong, ctypes.c_void_p)(a_vtbl[2])
+                get_desc1 = ctypes.WINFUNCTYPE(
+                    ctypes.c_long, ctypes.c_void_p, ctypes.POINTER(_DXGI_ADAPTER_DESC1)
+                )(a_vtbl[10])
+                try:
+                    desc = _DXGI_ADAPTER_DESC1()
+                    if get_desc1(adapter, ctypes.byref(desc)) == 0:
+                        budget_bytes = 0
+                        cur_usage_bytes = 0
+                        adapter3 = ctypes.c_void_p(0)
+                        if (
+                            query_interface(adapter, ctypes.byref(iid_adapter3), ctypes.byref(adapter3)) == 0
+                            and adapter3.value
+                        ):
+                            a3_vtbl = ctypes.cast(
+                                ctypes.cast(adapter3, ctypes.POINTER(ctypes.c_void_p))[0],
+                                ctypes.POINTER(ctypes.c_void_p),
+                            )
+                            a3_release = ctypes.WINFUNCTYPE(ctypes.c_ulong, ctypes.c_void_p)(a3_vtbl[2])
+                            query_vmem = ctypes.WINFUNCTYPE(
+                                ctypes.c_long,
+                                ctypes.c_void_p,
+                                ctypes.c_uint,
+                                ctypes.c_int,
+                                ctypes.POINTER(_DXGI_QUERY_VIDEO_MEMORY_INFO),
+                            )(a3_vtbl[14])
+                            try:
+                                mem = _DXGI_QUERY_VIDEO_MEMORY_INFO()
+                                if query_vmem(adapter3, 0, 0, ctypes.byref(mem)) == 0:
+                                    budget_bytes = int(mem.Budget)
+                                    cur_usage_bytes = int(mem.CurrentUsage)
+                            finally:
+                                a3_release(adapter3)
+
+                        raw_records.append(
+                            {
+                                "name": str(desc.Description).strip(),
+                                "vendor_id": int(desc.VendorId),
+                                "flags": int(desc.Flags),
+                                "luid": (int(desc.AdapterLuid.LowPart), int(desc.AdapterLuid.HighPart)),
+                                "dedicated_bytes": int(desc.DedicatedVideoMemory),
+                                "budget_bytes": budget_bytes,
+                                "current_usage_bytes": cur_usage_bytes,
+                            }
+                        )
+                finally:
+                    adapter_release(adapter)
+                idx += 1
+        finally:
+            factory_release(factory)
+
+        return _normalize_dxgi_adapters(raw_records)
+    except Exception:
+        logger.debug("Windows DXGI GPU enumeration unavailable", exc_info=True)
+        return []
+
+
+def probe_amd_gpus() -> list[GpuDeviceInfo]:
+    """Return hardware AMD GPUs discovered via Windows DXGI, sorted by dedicated VRAM descending."""
+    amd_items = [item for item in _enum_dxgi_hardware_adapters() if item.get("vendor") == "amd"]
+    amd_items.sort(key=lambda item: int(item["total_mb"]), reverse=True)
+    return [
+        GpuDeviceInfo(
+            index=idx,
+            name=str(item["name"]),
+            total_mb=int(item["total_mb"]),
+            free_mb=int(item["free_mb"]),
+            used_mb=int(item["used_mb"]),
+            driver_version="",
+            backend="vulkan",
+            vendor="amd",
+        )
+        for idx, item in enumerate(amd_items)
+    ]
+
+
+def probe_vulkan_gpus(*, include_non_amd: bool = False) -> list[GpuDeviceInfo]:
+    """Return hardware GPUs eligible for the Vulkan backend."""
+    if not include_non_amd:
+        return probe_amd_gpus()
+    hw_items = list(_enum_dxgi_hardware_adapters())
+    hw_items.sort(
+        key=lambda item: (1 if item.get("vendor") == "amd" else 0, int(item["total_mb"])),
+        reverse=True,
+    )
+    return [
+        GpuDeviceInfo(
+            index=idx,
+            name=str(item["name"]),
+            total_mb=int(item["total_mb"]),
+            free_mb=int(item["free_mb"]),
+            used_mb=int(item["used_mb"]),
+            driver_version="",
+            backend="vulkan",
+            vendor=str(item.get("vendor") or "unknown"),
+        )
+        for idx, item in enumerate(hw_items)
+    ]
+
+
+def resolve_gpu_backend_preference(snapshot: Any | None = None) -> str:
+    """Resolve configured `GPU_BACKEND` preference (`auto` | `cuda` | `vulkan`)."""
+    raw: Any = "auto"
+    if snapshot is not None and hasattr(snapshot, "get"):
+        raw = snapshot.get("GPU_BACKEND", "auto")
+    else:
+        raw = os.getenv("GPU_BACKEND", "auto")
+    cleaned = str(raw or "auto").strip().lower()
+    return cleaned if cleaned in ("auto", "cuda", "vulkan") else "auto"
+
+
+def select_ggml_discrete_devices(
+    devices: list[dict[str, Any]],
+    *,
+    backend: str = "cuda",
+    allow_non_amd_vulkan: bool = False,
+) -> tuple[list[dict[str, Any]], str]:
+    """Single source of truth for selecting discrete `GGML_BACKEND_DEVICE_TYPE_GPU` devices."""
+    matched: list[tuple[int, int, dict[str, Any]]] = []
+    for raw in devices:
+        if not isinstance(raw, dict):
+            continue
+        if int(raw.get("type", -1)) != GGML_BACKEND_DEVICE_TYPE_GPU:
+            continue
+        name = str(raw.get("name") or "").strip()
+        desc = str(raw.get("description") or "").strip()
+        upper_name = name.upper()
+        total_mb = int(raw.get("total_mb", 0) or 0)
+        free_mb = int(raw.get("free_mb", 0) or 0)
+        if backend == "vulkan":
+            if not upper_name.startswith("VULKAN"):
+                continue
+            is_amd = 1 if ("amd" in desc.lower() or "radeon" in desc.lower()) else 0
+            if not allow_non_amd_vulkan and not is_amd:
+                continue
+            matched.append(
+                (
+                    is_amd,
+                    total_mb,
+                    {
+                        "name": name,
+                        "description": desc,
+                        "type": GGML_BACKEND_DEVICE_TYPE_GPU,
+                        "backend": "vulkan",
+                        "total_mb": total_mb,
+                        "free_mb": free_mb,
+                    },
+                )
+            )
+        else:
+            if not upper_name.startswith("CUDA"):
+                continue
+            matched.append(
+                (
+                    1,
+                    total_mb,
+                    {
+                        "name": name,
+                        "description": desc,
+                        "type": GGML_BACKEND_DEVICE_TYPE_GPU,
+                        "backend": "cuda",
+                        "total_mb": total_mb,
+                        "free_mb": free_mb,
+                    },
+                )
+            )
+    if not matched:
+        return ([], "")
+    if backend == "vulkan":
+        matched.sort(key=lambda item: (item[0], item[1]), reverse=True)
+    ordered = [item[2] for item in matched]
+    return (ordered, str(ordered[0]["name"]))
+
+
+def ggml_device_to_gpu_info(dev: dict[str, Any], *, index: int = 0) -> GpuDeviceInfo:
+    """Convert an enumerated `ggml` discrete device dict into a unified `GpuDeviceInfo`."""
+    name = str(dev.get("description") or dev.get("name") or "").strip()
+    runtime_name = str(dev.get("name") or "").strip()
+    backend = str(dev.get("backend") or ("vulkan" if runtime_name.upper().startswith("VULKAN") else "cuda")).lower()
+    low = name.lower()
+    if "amd" in low or "radeon" in low:
+        vendor = "amd"
+    elif "nvidia" in low or "geforce" in low or "rtx" in low or "gtx" in low or backend == "cuda":
+        vendor = "nvidia"
+    elif "intel" in low or "arc" in low:
+        vendor = "intel"
+    else:
+        vendor = "unknown"
+    total_mb = max(0, int(dev.get("total_mb", 0) or 0))
+    free_mb = max(0, min(total_mb, int(dev.get("free_mb", 0) or 0))) if total_mb > 0 else max(0, int(dev.get("free_mb", 0) or 0))
+    used_mb = max(0, total_mb - free_mb)
+    return GpuDeviceInfo(
+        index=index,
+        name=name or runtime_name,
+        total_mb=total_mb,
+        free_mb=free_mb,
+        used_mb=used_mb,
+        driver_version="",
+        backend=backend,
+        vendor=vendor,
+        runtime_name=runtime_name,
+        memory_kind="dedicated",
+    )
+
+
+def probe_gpus(snapshot: Any | None = None) -> list[GpuDeviceInfo]:
+    """Discover eligible GPUs according to `GPU_BACKEND` (`auto`: NVIDIA CUDA first, else AMD Vulkan)."""
+    pref = resolve_gpu_backend_preference(snapshot)
+    if pref == "cuda":
+        return probe_nvidia_gpus()
+    if pref == "vulkan":
+        return probe_vulkan_gpus(include_non_amd=True)
+    nv = probe_nvidia_gpus()
+    if nv:
+        return nv
+    return probe_amd_gpus()
+
+
+def require_cuda_gpu(
+    *,
+    gpu_index: int = 0,
+    min_physical_vram_mb: int = 4096,
+    snapshot: Any | None = None,
+) -> GpuDeviceInfo:
+    pref = resolve_gpu_backend_preference(snapshot)
+    gpus = probe_gpus(snapshot)
     if not gpus:
+        if pref == "cuda":
+            raise FatalCudaError(
+                "未检测到可用的 NVIDIA CUDA 显卡（已禁用 CPU 回退），请检查显卡与 NVIDIA 驱动。"
+            )
+        if pref == "vulkan":
+            raise FatalCudaError(
+                "未检测到可用的 AMD Vulkan 独立显卡（已禁用 CPU 回退），请检查显卡与驱动。"
+            )
         raise FatalCudaError(
-            "未检测到可用的 NVIDIA CUDA 显卡（已禁用 CPU 回退），请检查显卡与 NVIDIA 驱动。"
+            "未检测到可用的 NVIDIA (CUDA) 或 AMD (Vulkan) 独立显卡（已禁用 CPU 回退），请检查显卡与驱动。"
         )
     if gpu_index < 0 or gpu_index >= len(gpus):
+        backend_label = "Vulkan" if gpus[0].backend == "vulkan" else "CUDA"
         raise FatalCudaError(
-            f"请求的 CUDA 设备编号 cuda:{gpu_index} 超出可用显卡数量（共 {len(gpus)} 张）。"
+            f"请求的 {backend_label} 设备编号 {gpu_index} 超出可用显卡数量（共 {len(gpus)} 张）。"
         )
     dev = gpus[gpu_index]
     if dev.total_mb < min_physical_vram_mb:
@@ -129,6 +513,9 @@ def require_cuda_gpu(*, gpu_index: int = 0, min_physical_vram_mb: int = 4096) ->
             f"显卡 {dev.name} 物理显存为 {dev.total_mb} MB，低于最低要求 {min_physical_vram_mb} MB。"
         )
     return dev
+
+
+require_gpu = require_cuda_gpu
 
 
 def terminate_process_tree(proc: subprocess.Popen[Any] | None, *, timeout_s: float = 5.0) -> bool:

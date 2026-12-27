@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import logging
 import os
 import socket
@@ -10,13 +11,27 @@ import threading
 import time
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 import httpx
 
 from core.errors import AppError, FatalCudaError, JobCancelledError, format_exit_code
-from core.gpu import GpuCoordinator, terminate_process_tree
-from core.hub import ensure_llama_runtime, resolve_gguf_files
+from core.gpu import (
+    GpuCoordinator,
+    GpuDeviceInfo,
+    ggml_device_to_gpu_info,
+    resolve_gpu_backend_preference,
+    terminate_process_tree,
+)
+from core.hub import (
+    REQUIRED_BASE_GGML_DLLS,
+    REQUIRED_CUDA_BACKEND_DLL,
+    REQUIRED_VULKAN_DLL,
+    ensure_llama_runtime,
+    probe_ggml_discrete_gpus,
+    resolve_gguf_files,
+    runtime_spec_for_backend,
+)
 from core.paths import WorkspacePaths, no_window_kwargs as _no_window_kwargs
 from core.settings import ConfigSnapshot
 from llm.vram import LlamaVramPlan, plan_llama_vram
@@ -30,6 +45,52 @@ def _pick_ephemeral_port() -> int:
         return int(sock.getsockname()[1])
 
 
+def _is_vulkan_server(server_exe: Path) -> bool:
+    """Return True if `server_exe` runs against the managed/local Vulkan backend."""
+    rt_dir = server_exe.parent
+    meta_file = rt_dir / "install-meta.json"
+    if meta_file.is_file():
+        try:
+            loaded = json.loads(meta_file.read_text(encoding="utf-8"))
+            if isinstance(loaded, dict):
+                meta_backend = str(loaded.get("backend") or "").strip().lower()
+                if meta_backend == "vulkan":
+                    return True
+                if meta_backend == "cuda":
+                    return False
+        except (OSError, ValueError):
+            pass
+    return (rt_dir / REQUIRED_VULKAN_DLL).is_file() and not (
+        rt_dir / REQUIRED_CUDA_BACKEND_DLL
+    ).is_file()
+
+
+def _has_ggml_shared_libs(runtime_dir: Path) -> bool:
+    if os.name == "nt":
+        return all((runtime_dir / dll).is_file() for dll in REQUIRED_BASE_GGML_DLLS)
+    return any((runtime_dir / name).is_file() for name in ("libllama.so", "libllama.dylib"))
+
+
+def _resolve_live_vulkan_gpu(server_exe: Path, snapshot: ConfigSnapshot) -> GpuDeviceInfo:
+    """Resolve the active discrete Vulkan GPU via live ggml probe so server and VRAM planner share one device."""
+    rt_dir = server_exe.parent
+    if not _has_ggml_shared_libs(rt_dir):
+        raise FatalCudaError(
+            f"本地 Vulkan 推理运行库缺少必要的 ggml 共享库（{rt_dir}），无法完成独立显卡验证（已禁用 CPU 回退），请重新准备运行库。"
+        )
+    allow_non_amd = resolve_gpu_backend_preference(snapshot) == "vulkan"
+    discrete_devs, _primary_dev = probe_ggml_discrete_gpus(
+        rt_dir,
+        backend="vulkan",
+        allow_non_amd_vulkan=allow_non_amd,
+    )
+    if not discrete_devs:
+        raise FatalCudaError(
+            "未检测到可用的 AMD Vulkan 独立显卡（已禁用核显与 CPU 回退），请检查显卡与驱动。"
+        )
+    return ggml_device_to_gpu_info(discrete_devs[0], index=0)
+
+
 @dataclass(frozen=True)
 class LocalServerEndpoint:
     base_url: str
@@ -38,7 +99,7 @@ class LocalServerEndpoint:
 
 
 class LlamaServerManager:
-    """Starts, shares, retires, and stops the managed local CUDA `llama-server`."""
+    """Starts, shares, retires, and stops the managed local CUDA/Vulkan `llama-server`."""
 
     def __init__(self, paths: WorkspacePaths, gpu: GpuCoordinator) -> None:
         self.paths = paths
@@ -79,6 +140,7 @@ class LlamaServerManager:
         snapshot: ConfigSnapshot,
         *,
         cancel_event: threading.Event | None = None,
+        on_status: Callable[[str], None] | None = None,
     ) -> LocalServerEndpoint:
         """Resolve runtime & GGUF weights and return a healthy local `llama-server` endpoint."""
         runtime_dir = ensure_llama_runtime(
@@ -86,6 +148,7 @@ class LlamaServerManager:
             snapshot,
             require_ggml_dlls=False,
             cancel_event=cancel_event,
+            on_status=on_status,
         )
         server_name = "llama-server.exe" if os.name == "nt" else "llama-server"
         explicit_srv = snapshot.raw("LLAMACPP_SERVER_PATH", "").strip()
@@ -102,8 +165,13 @@ class LlamaServerManager:
             str(snapshot.get("LLAMACPP_MODEL_REPO")),
             (str(snapshot.get("LLAMACPP_MODEL_FILE")),),
             (snapshot.raw("LLAMACPP_GGUF_PATH"),),
+            file_labels=("本地翻译模型",),
             cancel_event=cancel_event,
+            on_status=on_status,
         )
+
+        is_vulkan = _is_vulkan_server(server_exe)
+        backend_pref = resolve_gpu_backend_preference(snapshot)
 
         desired_key = (
             str(server_exe),
@@ -112,6 +180,8 @@ class LlamaServerManager:
             snapshot.get("LLAMACPP_PARALLEL"),
             snapshot.get("LLAMACPP_N_GPU_LAYERS"),
             int(snapshot.get("LLAMACPP_TRANSLATION_BATCH_SIZE", 12)) <= 1,
+            is_vulkan,
+            backend_pref,
         )
 
         with self._lock:
@@ -133,7 +203,13 @@ class LlamaServerManager:
         if cancel_event is not None and cancel_event.is_set():
             raise JobCancelledError("任务已取消")
 
-        plan = plan_llama_vram(model_path, snapshot)
+        live_vk_gpu = _resolve_live_vulkan_gpu(server_exe, snapshot) if is_vulkan else None
+        plan = plan_llama_vram(
+            model_path,
+            snapshot,
+            device=live_vk_gpu if (live_vk_gpu is not None and live_vk_gpu.total_mb > 0) else None,
+        )
+        spec = runtime_spec_for_backend("vulkan" if is_vulkan else "cuda")
         port = _pick_ephemeral_port()
         ngl = int(snapshot.get("LLAMACPP_N_GPU_LAYERS", 999))
 
@@ -158,10 +234,17 @@ class LlamaServerManager:
             "--kv-unified",
             "--no-webui",
         ]
+        if spec.server_args:
+            cmd.extend(spec.server_args)
+        if live_vk_gpu is not None and live_vk_gpu.runtime_name:
+            cmd.extend(["-dev", live_vk_gpu.runtime_name])
 
         env = dict(os.environ)
         env["LLAMA_ARG_FIT"] = "off"
         env["PATH"] = str(server_exe.parent) + os.pathsep + env.get("PATH", "")
+
+        if on_status is not None:
+            on_status("正在加载本地翻译模型，请稍候...")
 
         self.paths.logs_dir.mkdir(parents=True, exist_ok=True)
         log_path = self.paths.logs_dir / "llamacpp_server.log"
@@ -221,4 +304,6 @@ class LlamaServerManager:
             self._config_key = desired_key
             self._retiring = False
             self.gpu.set_llm_draining(False)
+        if on_status is not None:
+            on_status(f"本地翻译服务已就绪（{plan.parallel} 并发槽位）")
         return endpoint

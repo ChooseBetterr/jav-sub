@@ -56,7 +56,7 @@
 # 直接翻译已有日文 SRT（自动跳过语音识别，不会覆盖原文件）
 .\jav-sub-cli.cmd run sample-b.ja.srt --mode zh --json
 
-# 环境、CUDA、FFmpeg 与模型就绪状态自检
+# 环境、GPU（CUDA / Vulkan）、FFmpeg 与模型就绪状态自检
 .\jav-sub-cli.cmd doctor --json
 
 # 查看、校验或修改 config/config.json 持久化配置

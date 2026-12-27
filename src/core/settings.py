@@ -20,6 +20,7 @@ logger = logging.getLogger(__name__)
 
 _KEY_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 VALID_TRANSLATION_BACKENDS = ("llamacpp", "openai")
+VALID_GPU_BACKENDS = ("auto", "cuda", "vulkan")
 VALID_PROXY_PROTOCOLS = ("http", "https", "socks5")
 VALID_SUBTITLE_MODES = ("zh", "bilingual", "ja_only")
 DEFAULT_TERM_MALE = "肉棒"
@@ -176,6 +177,7 @@ SETTINGS_SPECS: tuple[SettingSpec, ...] = (
     ),
     SettingSpec("TRANSLATION_CUSTOM_GLOSSARY", "text", "", ui_writable=True),
     # Managed local llama.cpp settings
+    SettingSpec("GPU_BACKEND", "choice", "auto", choices=VALID_GPU_BACKENDS),
     SettingSpec("LLAMACPP_SERVER_PATH", "text", ""),
     SettingSpec("LLAMACPP_AUTO_DOWNLOAD", "bool", "1"),
     SettingSpec("LLAMACPP_MODEL_REPO", "text", "tencent/Hy-MT3-7B-GGUF"),

@@ -25,8 +25,9 @@ from asr.moss_spec import (
 )
 from core.errors import AppError, JobCancelledError
 from core.events import AppEvent, EventBus
-from core.gpu import GpuCoordinator
+from core.gpu import GpuCoordinator, resolve_gpu_backend_preference
 from core.hub import (
+    DownloadProgressLogger,
     _find_local_gguf,
     build_sync_http_client,
     ensure_llama_runtime,
@@ -532,6 +533,7 @@ def _stream_verified_hf_file(
     expected_bytes: int,
     cancel_event: threading.Event | None = None,
     on_bytes: Callable[[int], None] | None = None,
+    on_retry: Callable[[int, int], None] | None = None,
 ) -> Path:
     """Download one file from a fixed HF commit revision and verify its content SHA-256."""
     dest = Path(dest_path).resolve()
@@ -552,6 +554,7 @@ def _stream_verified_hf_file(
         cancel_event=cancel_event,
         cancel_message="模型下载已取消",
         on_progress=(lambda done, _tot: on_bytes(done)) if on_bytes is not None else None,
+        on_retry=on_retry,
         on_mismatch=lambda exp, act: AppError(
             "MODEL_HASH_MISMATCH",
             f"模型文件 {filename} SHA-256 校验失败（期望 {exp[:12]}，实际 {act[:12]}）。",
@@ -573,6 +576,7 @@ def _download_and_stage_pair(
     existing_pair: AsrModelPairInfo | None = None,
     cancel_event: threading.Event | None = None,
     on_progress: Callable[[float, str], None] | None = None,
+    on_status: Callable[[str], None] | None = None,
 ) -> tuple[Path, Path]:
     """Ensure both files of `target` exist locally and match their exact content SHA-256."""
     if not _HEX40_RE.fullmatch(target.revision):
@@ -584,15 +588,15 @@ def _download_and_stage_pair(
     managed_dir.mkdir(parents=True, exist_ok=True)
 
     specs = (
-        ("主模型", target.model_file, target.model_sha256, target.model_bytes, existing_pair.model_path if existing_pair else None, existing_pair.model_sha256 if existing_pair else ""),
-        ("音频投影模型", target.mmproj_file, target.mmproj_sha256, target.mmproj_bytes, existing_pair.mmproj_path if existing_pair else None, existing_pair.mmproj_sha256 if existing_pair else ""),
+        ("主模型", "语音识别模型", target.model_file, target.model_sha256, target.model_bytes, existing_pair.model_path if existing_pair else None, existing_pair.model_sha256 if existing_pair else ""),
+        ("音频投影模型", "音频投影模型", target.mmproj_file, target.mmproj_sha256, target.mmproj_bytes, existing_pair.mmproj_path if existing_pair else None, existing_pair.mmproj_sha256 if existing_pair else ""),
     )
     reused: list[Path | None] = []
-    for _label, _fname, exp_sha, _exp_bytes, cur_path, cur_sha in specs:
+    for _label, _log_label, _fname, exp_sha, _exp_bytes, cur_path, cur_sha in specs:
         ok = cur_path is not None and cur_sha == exp_sha and cur_path.is_file() and compute_file_sha256(cur_path, cancel_event=cancel_event) == exp_sha
         reused.append(cur_path.resolve() if ok and cur_path is not None else None)
 
-    total_to_dl = sum(spec[3] for spec, hit in zip(specs, reused) if hit is None)
+    total_to_dl = sum(spec[4] for spec, hit in zip(specs, reused) if hit is None)
     completed_bytes = 0
     last_emit_t = 0.0
 
@@ -608,22 +612,37 @@ def _download_and_stage_pair(
         on_progress(round(pct, 1), f"正在下载{file_label} ({pct:.0f}%)...")
 
     final_paths: list[Path] = []
-    for (label, fname, exp_sha, exp_bytes, _cp, _cs), hit in zip(specs, reused):
+    for (label, log_label, fname, exp_sha, exp_bytes, _cp, _cs), hit in zip(specs, reused):
         if hit is not None:
             final_paths.append(hit)
             continue
         _report(label, 0, force=True)
+        dest_file = managed_dir / fname
+        already_verified = _is_nonempty_file(dest_file) and compute_file_sha256(dest_file, cancel_event=cancel_event) == exp_sha.lower()
+        if already_verified:
+            completed_bytes += int(dest_file.stat().st_size)
+            final_paths.append(dest_file.resolve())
+            continue
+        prog = DownloadProgressLogger(log_label, on_status, total_bytes=exp_bytes)
+        prog.emit_start(exp_bytes)
+
+        def _on_file_bytes(n: int, *, _lbl: str = label, _prog: DownloadProgressLogger = prog, _exp: int = exp_bytes) -> None:
+            _report(_lbl, n)
+            _prog.update(done_bytes=n, total_bytes=_exp)
+
         out = _stream_verified_hf_file(
             snapshot,
             repo=target.repo,
             revision=target.revision,
             filename=fname,
-            dest_path=managed_dir / fname,
+            dest_path=dest_file,
             expected_sha256=exp_sha,
             expected_bytes=exp_bytes,
             cancel_event=cancel_event,
-            on_bytes=lambda n, lbl=label: _report(lbl, n),
+            on_bytes=_on_file_bytes,
+            on_retry=prog.emit_retry,
         )
+        prog.emit_done(verified=True)
         completed_bytes += int(out.stat().st_size)
         final_paths.append(out)
     return (final_paths[0], final_paths[1])
@@ -651,6 +670,7 @@ def ensure_asr_model_pair(
             repo,
             (model_file, mmproj_file),
             (snapshot.raw("ASR_GGUF_PATH"), snapshot.raw("ASR_MMPROJ_PATH")),
+            file_labels=("语音识别模型", "音频投影模型"),
             cancel_event=cancel_event,
             on_status=on_status,
         )
@@ -664,7 +684,7 @@ def ensure_asr_model_pair(
         snapshot,
         bundled,
         cancel_event=cancel_event,
-        on_progress=(lambda _pct, msg: on_status(msg)) if on_status else None,
+        on_status=on_status,
     )
     sup = (bundled.model_sha256, bundled.mmproj_sha256)
     write_active_asr_manifest(
@@ -793,11 +813,17 @@ class AsrModelUpdateManager:
         self._bg_check_remote = False
         self._state = _make_state()
 
-    @staticmethod
-    def _default_trial_load(runtime_dir: Path, model_path: Path, mmproj_path: Path) -> None:
+    def _default_trial_load(self, runtime_dir: Path, model_path: Path, mmproj_path: Path) -> None:
         from asr.moss_ggml_engine import MossGgmlEngine
 
-        engine = MossGgmlEngine(runtime_dir=runtime_dir, model_path=model_path, mmproj_path=mmproj_path, gpu_device_index=0)
+        allow_non_amd = resolve_gpu_backend_preference(self.settings.current()) == "vulkan"
+        engine = MossGgmlEngine(
+            runtime_dir=runtime_dir,
+            model_path=model_path,
+            mmproj_path=mmproj_path,
+            gpu_device_index=0,
+            allow_non_amd_vulkan=allow_non_amd,
+        )
         engine.close()
 
     def _set_candidate_locked(self, candidate: AsrModelTargetSpec | None, explicit: bool) -> None:
@@ -1138,7 +1164,7 @@ class AsrModelUpdateManager:
             matches_bundled = (target.model_sha256, target.mmproj_sha256) == (bundled.model_sha256, bundled.mmproj_sha256)
             if not matches_bundled:
                 with self._lock:
-                    self._state.update(state="verifying", progress=99.0, message="正在校验新权重与本地 CUDA 运行库兼容性...")
+                    self._state.update(state="verifying", progress=99.0, message="正在校验新权重与本地推理运行库兼容性...")
                 self._emit()
                 ok, reason = self._can_apply()
                 if not ok:

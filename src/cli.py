@@ -12,8 +12,12 @@ from typing import Any
 
 from core.errors import OutputConflictError
 from core.events import EventBus
-from core.gpu import probe_nvidia_gpus
-from core.hub import check_gguf_ready, check_llama_runtime_ready
+from core.hub import (
+    check_gguf_ready,
+    check_llama_runtime_ready,
+    runtime_spec_for_backend,
+    select_runtime_spec,
+)
 from core.media import SUBTITLE_EXTENSIONS, find_media_tool
 from core.model_updater import inspect_local_asr_pair
 from core.paths import WorkspaceInstanceLock, WorkspacePaths, default_paths, read_app_version
@@ -48,8 +52,8 @@ def build_doctor_report(paths: WorkspacePaths, settings: SettingsManager) -> dic
     except Exception:
         pass
 
-    gpus = probe_nvidia_gpus()
-    runtime_ok, runtime_reason = check_llama_runtime_ready(paths, snap)
+    spec, gpus = select_runtime_spec(snap, paths)
+    runtime_ok, runtime_reason = check_llama_runtime_ready(paths, snap, backend=spec.backend)
     asr_ready = inspect_local_asr_pair(paths, snap, allow_compute_hash=False) is not None
     llm_ready, _ = check_gguf_ready(
         paths,
@@ -60,6 +64,7 @@ def build_doctor_report(paths: WorkspacePaths, settings: SettingsManager) -> dic
 
     min_vram = 8000 if snap.translation_backend == "llamacpp" else int(snap.get("ASR_MIN_PHYSICAL_VRAM_MB", 4096))
     gpu_ok = bool(gpus) and gpus[0].total_mb >= int(snap.get("ASR_MIN_PHYSICAL_VRAM_MB", 4096))
+    active_backend = gpus[0].backend if gpus else spec.backend
 
     return {
         "ok": bool(ffmpeg_ok and ffprobe_ok and gpu_ok and not settings.file_error),
@@ -67,6 +72,7 @@ def build_doctor_report(paths: WorkspacePaths, settings: SettingsManager) -> dic
         "ffmpeg": {"ok": ffmpeg_ok and ffprobe_ok, "path": ffmpeg_path},
         "cuda": {
             "ok": gpu_ok,
+            "backend": active_backend,
             "recommended_vram_mb": min_vram,
             "devices": [
                 {
@@ -75,6 +81,8 @@ def build_doctor_report(paths: WorkspacePaths, settings: SettingsManager) -> dic
                     "total_mb": g.total_mb,
                     "free_mb": g.free_mb,
                     "driver_version": g.driver_version,
+                    "backend": g.backend,
+                    "vendor": g.vendor,
                 }
                 for g in gpus
             ],
@@ -119,7 +127,7 @@ def run_cli(argv: list[str], *, paths: WorkspacePaths | None = None) -> int:
     p_run.add_argument("--max-workers", type=int, default=0, help="API 并发请求数")
     p_run.add_argument("--json", action="store_true", dest="json_output", help="输出结构化 JSONL 事件")
 
-    p_doc = sub.add_parser("doctor", help="检查本机运行环境、CUDA、FFmpeg 与模型就绪状态")
+    p_doc = sub.add_parser("doctor", help="检查本机运行环境、GPU、FFmpeg 与模型就绪状态")
     p_doc.add_argument("--json", action="store_true", dest="json_output", help="输出 JSON 诊断结果")
 
     p_cfg = sub.add_parser("config", help="查看、校验或修改持久化配置")
@@ -137,13 +145,20 @@ def run_cli(argv: list[str], *, paths: WorkspacePaths | None = None) -> int:
             print(f"jav-sub v{report['version']} 环境自检")
             print(f"  FFmpeg / FFprobe : {'正常' if report['ffmpeg']['ok'] else '缺失'}")
             devs = report["cuda"]["devices"]
+            active_backend = str(report["cuda"].get("backend") or "cuda")
             if devs:
                 d0 = devs[0]
-                print(f"  NVIDIA GPU       : {d0['name']} ({d0['total_mb']} MiB, 空闲 {d0['free_mb']} MiB)")
+                if d0.get("backend") == "vulkan":
+                    gpu_label = "AMD GPU (Vulkan) " if d0.get("vendor") == "amd" else "GPU (Vulkan)     "
+                else:
+                    gpu_label = "NVIDIA GPU       "
+                print(f"  {gpu_label}: {d0['name']} ({d0['total_mb']} MiB, 空闲 {d0['free_mb']} MiB)")
             else:
-                print("  NVIDIA GPU       : 未检测到可用 CUDA 显卡")
+                print("  可用独立显卡     : 未检测到可用的 NVIDIA (CUDA) 或 AMD (Vulkan) 独立显卡")
             m = report["models"]
-            print(f"  CUDA 推理运行库  : {'已就绪' if m['llama_cpp_runtime_ready'] else '首次使用时自动下载'}")
+            rt_name = runtime_spec_for_backend(active_backend).display_name
+            rt_label = f"{rt_name} 推理运行库".ljust(12)
+            print(f"  {rt_label}: {'已就绪' if m['llama_cpp_runtime_ready'] else '首次使用时自动下载'}")
             print(f"  MOSS 识别模型    : {'已就绪' if m['asr_gguf_ready'] else '首次转录时自动下载'}")
             print(f"  Hy-MT3 翻译模型  : {'已就绪' if m['local_llm_gguf_ready'] else '首次本地翻译时自动下载'}")
             if report["config"]["file_error"]:

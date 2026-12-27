@@ -47,7 +47,7 @@ _NTSTATUS_NAMES: dict[int, tuple[str, str]] = {
     0xC0000005: ("STATUS_ACCESS_VIOLATION", "原生库发生内存访问越界"),
     0xC000001D: ("STATUS_ILLEGAL_INSTRUCTION", "CPU 不支持所需指令集（如 AVX2）"),
     0xC000007B: ("STATUS_INVALID_IMAGE_FORMAT", "32/64 位 DLL 架构不匹配"),
-    0xC0000135: ("STATUS_DLL_NOT_FOUND", "缺少必要的运行时 DLL（如 CUDA 或 VC++ 运行库）"),
+    0xC0000135: ("STATUS_DLL_NOT_FOUND", "缺少必要的运行时 DLL（如显卡驱动、CUDA 或 VC++ 运行库）"),
     0xC0000142: ("STATUS_DLL_INIT_FAILED", "DLL 初始化失败（常见于显卡驱动异常或桌面会话受限）"),
     0xC0000409: ("STATUS_STACK_BUFFER_OVERRUN", "原生库触发栈保护中止"),
 }
@@ -55,15 +55,28 @@ _NTSTATUS_NAMES: dict[int, tuple[str, str]] = {
 _FATAL_CUDA_PATTERNS: tuple[str, ...] = (
     "cuda out of memory",
     "out of memory allocating",
+    "out of memory creating llama_context",
+    "out of memory or invalid gguf",
     "cuda 显存不足",
+    "显存不足：",
     "ggml cuda 设备不可用",
+    "ggml gpu 设备不可用",
     "无法初始化 ggml cuda",
+    "无法初始化 ggml",
     "cuda graph compute failed",
+    "graph compute failed",
     "llama_init_from_model",
     "llama_batch_ext",
     "llama_process(",
     "llama_get_logits_ith",
     "cuda error",
+    "vulkan error",
+    "ggml_vulkan",
+    "vk::",
+    "outofdevicememory",
+    "devicelost",
+    "device lost",
+    "no vulkan",
     "cublas",
     "illegal memory access",
     "device-side assert",
@@ -111,14 +124,14 @@ def classify_job_error(exc: BaseException) -> tuple[str, str]:
     lower = raw.lower()
 
     if is_fatal_cuda_error(exc):
-        if "out of memory" in lower or "显存不足" in lower or "status=-2" in lower:
+        if "out of memory" in lower or "outofdevicememory" in lower or "显存不足" in lower or "status=-2" in lower:
             return (
                 "OUT_OF_MEMORY",
                 "显卡显存不足，请关闭其他占用显存的程序后重试（语音识别需 ≥ 4 GB 物理显存，本地翻译推荐 ≥ 8 GB 显存）。",
             )
         return (
             "CUDA_ERROR",
-            f"CUDA 推理引擎运行异常，请检查 NVIDIA 显卡驱动与显存状态：{raw[:240]}",
+            f"GPU 推理引擎运行异常，请检查显卡驱动与显存状态：{raw[:240]}",
         )
 
     if isinstance(exc, httpx.HTTPStatusError):

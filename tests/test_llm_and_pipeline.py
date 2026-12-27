@@ -1781,3 +1781,206 @@ def test_audit_round2_reserved_rename_retry_conflict_concurrent_reexport_and_sti
     contents = {p_out1.read_text(encoding="utf-8").strip().splitlines()[-1], p_out2.read_text(encoding="utf-8").strip().splitlines()[-1]}
     assert contents == {"字幕内容ALPHA", "字幕内容BETA"}
     store.close()
+
+
+def test_vulkan_vram_planner_server_flags_and_cli_doctor(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    import os
+    import types
+
+    import cli as cli_mod
+    from core import hub as hub_mod
+    from core.errors import FatalCudaError
+    from core.gpu import GpuCoordinator, GpuDeviceInfo
+    import llm.local_server as ls_mod
+    import llm.vram as vram_mod
+
+    ws = WorkspacePaths(tmp_path / "vk_llm_ws")
+    ws.ensure_runtime_dirs()
+    settings = SettingsManager(ws)
+    snap = settings.current()
+
+    # 1. VRAM planner on 8 GB and 16 GB AMD Vulkan GPUs does not double-tax WDDM Budget.
+    amd_8g = GpuDeviceInfo(
+        index=0,
+        name="AMD Radeon RX 7600",
+        total_mb=7949,
+        free_mb=6200,
+        used_mb=1749,
+        backend="vulkan",
+        vendor="amd",
+    )
+    monkeypatch.setattr(vram_mod, "probe_nvidia_gpus", lambda: [])
+    monkeypatch.setattr(vram_mod, "probe_amd_gpus", lambda: [amd_8g])
+    plan_vk8 = plan_llama_vram(tmp_path / "missing.gguf", snap)
+    assert plan_vk8.ctx_per_slot == 2048 and 2 <= plan_vk8.parallel <= 5
+
+    amd_16g = GpuDeviceInfo(
+        index=0,
+        name="AMD Radeon RX 7800 XT",
+        total_mb=16368,
+        free_mb=14500,
+        used_mb=1868,
+        backend="vulkan",
+        vendor="amd",
+    )
+    monkeypatch.setattr(vram_mod, "probe_amd_gpus", lambda: [amd_16g])
+    plan_vk16 = plan_llama_vram(tmp_path / "missing.gguf", snap)
+    assert plan_vk16.parallel == 8 and plan_vk16.ctx_per_slot == 2048
+
+    amd_tight = GpuDeviceInfo(
+        index=0,
+        name="AMD Radeon RX 7600",
+        total_mb=8192,
+        free_mb=4600,
+        used_mb=3592,
+        backend="vulkan",
+        vendor="amd",
+    )
+    monkeypatch.setattr(vram_mod, "probe_amd_gpus", lambda: [amd_tight])
+    with pytest.raises(FatalCudaError, match="可用显存不足"):
+        plan_llama_vram(tmp_path / "missing.gguf", snap)
+
+    # Explicit `device=` bypasses redundant DXGI/nvidia-smi probing and uses the passed GPU directly.
+    monkeypatch.setattr(vram_mod, "probe_nvidia_gpus", lambda: [])
+    monkeypatch.setattr(vram_mod, "probe_amd_gpus", lambda: [])
+    plan_direct = plan_llama_vram(tmp_path / "missing.gguf", snap, device=amd_16g)
+    assert plan_direct.parallel == 8 and plan_direct.ctx_per_slot == 2048
+
+    # 2. LlamaServerManager uses live discrete GPU probing (ignoring stale meta indices):
+    #    - 1 eligible AMD dGPU (even when another non-AMD dGPU like Intel Arc occupies Vulkan0)
+    #      -> ALWAYS passes `-fa on -sm none -dev Vulkan1` AND passes that live device to `plan_llama_vram`
+    #    - >1 discrete GPUs -> `-fa on -sm none -dev <live_primary>`
+    #    - 0 discrete GPUs (iGPU-only) -> raises FatalCudaError
+    rt_dir = ws.runtime_llama_dir
+    rt_dir.mkdir(parents=True, exist_ok=True)
+    server_name = "llama-server.exe" if os.name == "nt" else "llama-server"
+    srv_exe = rt_dir / server_name
+    srv_exe.write_bytes(b"srv")
+    for dll in ("ggml.dll", "ggml-base.dll", "ggml-vulkan.dll", "llama.dll"):
+        (rt_dir / dll).write_bytes(b"vk")
+    (rt_dir / "install-meta.json").write_text(
+        json.dumps(
+            {
+                "version": hub_mod.PINNED_LLAMACPP_VERSION,
+                "tag": hub_mod.PINNED_LLAMACPP_ABI_TAG,
+                "backend": "vulkan",
+                "devices": [
+                    "Vulkan1: AMD Radeon RX 7800 XT (16368 MiB, 14500 MiB free)",
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    fake_gguf = ws.models_dir / "fake-hymt3.gguf"
+    fake_gguf.write_bytes(b"GGUF")
+
+    # Keep DXGI probe empty during server launch to prove VRAM planning consumes the live selected ggml device.
+    monkeypatch.setattr(vram_mod, "probe_amd_gpus", lambda: [])
+    monkeypatch.setattr(ls_mod, "ensure_llama_runtime", lambda *_a, **_kw: rt_dir)
+    monkeypatch.setattr(ls_mod, "resolve_gguf_files", lambda *_a, **_kw: [fake_gguf])
+
+    captured_cmds: list[list[str]] = []
+
+    class _FakeProc:
+        pid = 42424
+
+        def poll(self) -> int | None:
+            return None
+
+        def kill(self) -> None:
+            return None
+
+        def wait(self, timeout: float | None = None) -> int:
+            return 0
+
+    def _fake_popen(cmd: list[str], **_kw: Any) -> _FakeProc:
+        captured_cmds.append(list(cmd))
+        return _FakeProc()
+
+    class _FakeHttpClient:
+        def __init__(self, **_kw: Any) -> None:
+            pass
+
+        def __enter__(self) -> "_FakeHttpClient":
+            return self
+
+        def __exit__(self, *_a: Any) -> None:
+            return None
+
+        def get(self, _url: str) -> Any:
+            return types.SimpleNamespace(status_code=200)
+
+    monkeypatch.setattr(ls_mod.subprocess, "Popen", _fake_popen)
+    monkeypatch.setattr(ls_mod.httpx, "Client", _FakeHttpClient)
+    monkeypatch.setattr(ls_mod, "terminate_process_tree", lambda *_a, **_kw: True)
+
+    single_dgpu = [
+        {
+            "name": "Vulkan1",
+            "description": "AMD Radeon RX 7800 XT",
+            "type": 1,
+            "backend": "vulkan",
+            "total_mb": 16368,
+            "free_mb": 14500,
+        }
+    ]
+    monkeypatch.setattr(ls_mod, "probe_ggml_discrete_gpus", lambda *_a, **_kw: (single_dgpu, "Vulkan1"))
+
+    mgr = ls_mod.LlamaServerManager(ws, GpuCoordinator())
+    server_status_logs: list[str] = []
+    try:
+        ep = mgr.ensure_running(snap, on_status=server_status_logs.append)
+        assert ep.plan.parallel == 8
+        assert captured_cmds
+        cmd_single = captured_cmds[-1]
+        assert "-fa" in cmd_single and cmd_single[cmd_single.index("-fa") + 1] == "on"
+        assert "-sm" in cmd_single and cmd_single[cmd_single.index("-sm") + 1] == "none"
+        assert "-dev" in cmd_single and cmd_single[cmd_single.index("-dev") + 1] == "Vulkan1"
+        assert "正在加载本地翻译模型，请稍候..." in server_status_logs
+        assert any(line.startswith("本地翻译服务已就绪") for line in server_status_logs)
+    finally:
+        mgr.shutdown()
+
+    multi_dgpu = [
+        {"name": "Vulkan2", "description": "AMD Radeon RX 7900 XTX", "type": 1, "total_mb": 24560, "free_mb": 22000},
+        {"name": "Vulkan1", "description": "AMD Radeon RX 6600", "type": 1, "total_mb": 8176, "free_mb": 7200},
+    ]
+    monkeypatch.setattr(ls_mod, "probe_ggml_discrete_gpus", lambda *_a, **_kw: (multi_dgpu, "Vulkan2"))
+    try:
+        mgr.ensure_running(snap)
+        cmd_multi = captured_cmds[-1]
+        assert "-fa" in cmd_multi and cmd_multi[cmd_multi.index("-fa") + 1] == "on"
+        assert "-sm" in cmd_multi and cmd_multi[cmd_multi.index("-sm") + 1] == "none"
+        assert "-dev" in cmd_multi and cmd_multi[cmd_multi.index("-dev") + 1] == "Vulkan2"
+    finally:
+        mgr.shutdown()
+
+    monkeypatch.setattr(ls_mod, "probe_ggml_discrete_gpus", lambda *_a, **_kw: ([], ""))
+    with pytest.raises(FatalCudaError, match="独立显卡"):
+        mgr.ensure_running(snap)
+
+    # Missing ggml shared libraries in a Vulkan runtime must fail loudly rather than skipping GPU verification.
+    (rt_dir / "ggml.dll").unlink()
+    try:
+        with pytest.raises(FatalCudaError, match="共享库"):
+            mgr.ensure_running(snap)
+    finally:
+        (rt_dir / "ggml.dll").write_bytes(b"vk")
+
+    # 3. CLI `doctor` (text + --json) surfaces AMD Vulkan backend and runtime cleanly.
+    monkeypatch.setattr(cli_mod, "find_media_tool", lambda name, _p=None: Path(f"C:/bin/{name}.exe"))
+    monkeypatch.setattr(hub_mod, "probe_gpus", lambda _s=None: [amd_8g])
+    rc_json = run_cli(["doctor", "--json"], paths=ws)
+    assert rc_json == 0
+    doc_json = json.loads(capsys.readouterr().out)
+    assert doc_json["ok"] is True
+    assert doc_json["cuda"]["backend"] == "vulkan"
+    assert doc_json["cuda"]["devices"][0]["vendor"] == "amd"
+
+    rc_txt = run_cli(["doctor"], paths=ws)
+    assert rc_txt == 0
+    doc_txt = capsys.readouterr().out
+    assert "AMD GPU (Vulkan)" in doc_txt
+    assert "Vulkan 推理运行库" in doc_txt
