@@ -388,6 +388,18 @@ function openJobMoreMenu(anchorBtn, job, handlers = {}) {
         }
       },
     });
+    if (!isSrtSourceJob(job)) {
+      addItem({
+        label: '封装软字幕 (MKV)…',
+        meta: '.mkv',
+        action: 'mux-mkv',
+        onClick: () => {
+          if (typeof handlers.onOpenMux === 'function') {
+            handlers.onOpenMux(job);
+          }
+        },
+      });
+    }
     addDivider();
     addItem({
       label: '重新翻译（按当前翻译设置）',
@@ -421,6 +433,18 @@ function openJobMoreMenu(anchorBtn, job, handlers = {}) {
         }
       },
     });
+    if (!isSrtSourceJob(job)) {
+      addItem({
+        label: '封装软字幕 (MKV)…',
+        meta: '.mkv',
+        action: 'mux-mkv',
+        onClick: () => {
+          if (typeof handlers.onOpenMux === 'function') {
+            handlers.onOpenMux(job);
+          }
+        },
+      });
+    }
     addDivider();
     addItem({
       label: '翻译为译文字幕（跳过识别）',
@@ -492,7 +516,7 @@ function populateJobActions(
   actionsEl,
   job,
   onRefreshNeeded,
-  { isFirstPending = false, onOpenSaveAs = null, onRetranslate = null } = {}
+  { isFirstPending = false, onOpenSaveAs = null, onOpenMux = null, onRetranslate = null } = {}
 ) {
   actionsEl.textContent = '';
 
@@ -516,7 +540,7 @@ function populateJobActions(
     });
     const btnMore = makeBtn('···', 'btn-secondary job-more-btn', (ev) => {
       ev.stopPropagation();
-      openJobMoreMenu(btnMore, job, { onRefreshNeeded, onOpenSaveAs, onRetranslate });
+      openJobMoreMenu(btnMore, job, { onRefreshNeeded, onOpenSaveAs, onOpenMux, onRetranslate });
     });
     btnMore.title = '重新导出或重新翻译';
     btnMore.setAttribute('aria-label', '更多操作');
@@ -712,6 +736,7 @@ export function renderJobsView(state, onRefreshNeeded, handlers = {}) {
       populateJobActions(actions, job, onRefreshNeeded, {
         isFirstPending,
         onOpenSaveAs: handlers.onOpenSaveAs,
+        onOpenMux: handlers.onOpenMux,
         onRetranslate: handlers.onRetranslate,
       });
       card.dataset.renderedStatus = actionKey;

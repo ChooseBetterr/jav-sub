@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import queue
 import subprocess
 import sys
 import threading
@@ -14,6 +15,14 @@ from typing import Any, Callable
 
 from asr.cache import AsrChunkCache, compute_asr_signature
 from asr.chunking import AudioChunkSpec, plan_seam_window_spec, slice_seam_window_wav
+from asr.moss_ggml_engine import (
+    DEFAULT_ASR_MAX_MANUAL_PARALLEL,
+    DEFAULT_BASE_N_CTX,
+    AsrConcurrencyPlan,
+    compute_moss_pool_ctx,
+    estimate_moss_vram_mib,
+    plan_asr_concurrency,
+)
 from asr.moss_spec import (
     DEFAULT_MOSS_DECODE_TOKENS_PER_SECOND,
     build_moss_prompt,
@@ -53,34 +62,58 @@ class AsrWorkerManager:
         self.gpu = gpu
         self._lock = threading.Lock()
         self._proc: subprocess.Popen[str] | None = None
-        self._loaded_key: tuple[Any, ...] | None = None
+        self._loaded_base_key: tuple[Any, ...] | None = None
+        self._loaded_parallel: int = 1
+        self._loaded_ctx: int = DEFAULT_BASE_N_CTX
+        self._loaded_unified: bool = False
+        self._loaded_auto: bool = False
+        self._loaded_cold_single: bool = False
         self._idle_timer: threading.Timer | None = None
         self.gpu.register_evict_hook("asr", self.shutdown)
 
-    def shutdown(self) -> bool:
+    def shutdown(self, *, force: bool = False) -> bool:
         with self._lock:
             self._cancel_idle_timer_unlocked()
             proc = self._proc
             self._proc = None
-            self._loaded_key = None
+            self._loaded_base_key = None
+            self._loaded_parallel = 1
+            self._loaded_ctx = DEFAULT_BASE_N_CTX
+            self._loaded_unified = False
+            self._loaded_auto = False
+            self._loaded_cold_single = False
         if proc is None:
             return True
         if proc.poll() is not None:
             return True
-        try:
-            if proc.stdin and not proc.stdin.closed:
-                proc.stdin.write(json.dumps({"op": "shutdown"}) + "\n")
-                proc.stdin.flush()
-                proc.stdin.close()
-            proc.wait(timeout=4.0)
-            return True
-        except Exception:
-            pass
+        if not force:
+            try:
+                if proc.stdin and not proc.stdin.closed:
+                    proc.stdin.write(json.dumps({"op": "shutdown"}) + "\n")
+                    proc.stdin.flush()
+                    proc.stdin.close()
+                proc.wait(timeout=4.0)
+                return True
+            except Exception:
+                pass
+        else:
+            try:
+                if proc.stdin and not proc.stdin.closed:
+                    proc.stdin.close()
+            except Exception:
+                pass
         stopped = terminate_process_tree(proc, timeout_s=5.0)
         if not stopped and proc.poll() is None:
             self.gpu.record_stuck_process("asr", proc)
             return False
         return True
+
+    def _ensure_worker_stopped(self, *, force: bool = False) -> None:
+        if not self.shutdown(force=force) or self.gpu.status_snapshot().get("stuck"):
+            raise AppError(
+                "GPU_CLEANUP_PENDING",
+                "旧的语音识别进程尚未退出，请点击顶部「重试清理」后再试。",
+            )
 
     def _cancel_idle_timer_unlocked(self) -> None:
         if self._idle_timer is not None:
@@ -100,6 +133,46 @@ class AsrWorkerManager:
     def _spawn_worker_command(self) -> list[str]:
         return [sys.executable, "-m", "asr.worker"]
 
+    def _try_reuse_warm_worker(
+        self,
+        base_key: tuple[Any, ...],
+        *,
+        raw_parallel: Any,
+        uncached_count: int,
+    ) -> tuple[subprocess.Popen[str], AsrConcurrencyPlan] | None:
+        with self._lock:
+            if (
+                self._proc is None
+                or self._proc.poll() is not None
+                or self._loaded_base_key != base_key
+            ):
+                return None
+
+            is_manual = isinstance(raw_parallel, int) and not isinstance(raw_parallel, bool)
+            if is_manual:
+                req_k = max(1, min(DEFAULT_ASR_MAX_MANUAL_PARALLEL, int(raw_parallel)))
+                req_ctx = compute_moss_pool_ctx(req_k)
+                req_unified = req_k > 1
+                if (
+                    self._loaded_parallel != req_k
+                    or self._loaded_ctx != req_ctx
+                    or self._loaded_unified != req_unified
+                ):
+                    return None
+            else:
+                if uncached_count > 1 and (not self._loaded_auto or self._loaded_cold_single):
+                    return None
+
+            self._cancel_idle_timer_unlocked()
+            plan = AsrConcurrencyPlan(
+                parallel=self._loaded_parallel,
+                n_ctx=self._loaded_ctx,
+                kv_unified=self._loaded_unified,
+                estimated_vram_mib=estimate_moss_vram_mib(self._loaded_parallel, self._loaded_ctx),
+                auto=self._loaded_auto,
+            )
+            return (self._proc, plan)
+
     def _ensure_worker_loaded(
         self,
         runtime_dir: Path,
@@ -110,10 +183,19 @@ class AsrWorkerManager:
         mmproj_sha256: str = "",
         gpu_index: int = 0,
         allow_non_amd_vulkan: bool = False,
+        n_seq_max: int = 1,
+        n_ctx: int = DEFAULT_BASE_N_CTX,
+        kv_unified: bool = False,
+        auto_fallback_parallel: bool = False,
+        cold_single: bool = False,
         cancel_event: threading.Event | None,
         on_status: Callable[[str], None] | None = None,
     ) -> subprocess.Popen[str]:
-        desired_key = (
+        req_seq_max = max(1, int(n_seq_max))
+        req_ctx = int(n_ctx)
+        req_unified = bool(kv_unified) if req_seq_max > 1 else False
+        req_auto = bool(auto_fallback_parallel)
+        base_key = (
             str(runtime_dir),
             str(model_path),
             str(mmproj_path),
@@ -127,11 +209,23 @@ class AsrWorkerManager:
             if (
                 self._proc is not None
                 and self._proc.poll() is None
-                and self._loaded_key == desired_key
+                and self._loaded_base_key == base_key
             ):
-                return self._proc
+                exact_match = (
+                    self._loaded_parallel == req_seq_max
+                    and self._loaded_ctx == req_ctx
+                    and self._loaded_unified == req_unified
+                )
+                auto_match = (
+                    req_auto
+                    and self._loaded_auto
+                    and not self._loaded_cold_single
+                    and not cold_single
+                )
+                if exact_match or auto_match:
+                    return self._proc
 
-        self.shutdown()
+        self._ensure_worker_stopped()
 
         if cancel_event is not None and cancel_event.is_set():
             raise JobCancelledError("任务已取消")
@@ -166,7 +260,12 @@ class AsrWorkerManager:
 
         with self._lock:
             self._proc = proc
-            self._loaded_key = None
+            self._loaded_base_key = None
+            self._loaded_parallel = 1
+            self._loaded_ctx = DEFAULT_BASE_N_CTX
+            self._loaded_unified = False
+            self._loaded_auto = False
+            self._loaded_cold_single = False
 
         resp = self._send_command(
             proc,
@@ -177,21 +276,38 @@ class AsrWorkerManager:
                 "mmproj_path": str(mmproj_path),
                 "gpu_index": int(gpu_index),
                 "allow_non_amd_vulkan": bool(allow_non_amd_vulkan),
+                "n_seq_max": req_seq_max,
+                "n_ctx": req_ctx,
+                "kv_unified": req_unified,
+                "auto_fallback_parallel": req_auto,
             },
             timeout_s=180.0,
             cancel_event=cancel_event,
         )
         if not resp.get("ok"):
-            self.shutdown()
+            self.shutdown(force=True)
             err = str(resp.get("error") or "ASR worker 模型加载失败")
             if resp.get("fatal_cuda") or is_fatal_cuda_error(RuntimeError(err)):
                 raise FatalCudaError(err)
             raise AppError("ASR_LOAD_FAILED", err)
 
+        actual_parallel = max(1, int(resp.get("n_seq_max") or req_seq_max))
+        actual_ctx = int(resp.get("n_ctx") or req_ctx)
+        actual_unified = bool(
+            resp.get("kv_unified") if "kv_unified" in resp else (actual_parallel > 1 and req_unified)
+        )
         with self._lock:
-            self._loaded_key = desired_key
+            self._loaded_base_key = base_key
+            self._loaded_parallel = actual_parallel
+            self._loaded_ctx = actual_ctx
+            self._loaded_unified = actual_unified
+            self._loaded_auto = req_auto
+            self._loaded_cold_single = bool(cold_single)
         if on_status is not None:
-            on_status("语音识别引擎已就绪")
+            if actual_parallel > 1:
+                on_status(f"语音识别引擎已就绪（{actual_parallel} 路并发）")
+            else:
+                on_status("语音识别引擎已就绪")
         return proc
 
     def _send_command(
@@ -226,18 +342,98 @@ class AsrWorkerManager:
 
         while worker_thread.is_alive():
             if cancel_event is not None and cancel_event.is_set():
-                self.shutdown()
+                self.shutdown(force=True)
                 raise JobCancelledError("任务已取消")
             if time.monotonic() >= deadline:
-                self.shutdown()
+                self._ensure_worker_stopped(force=True)
                 action_label = "模型加载超时" if payload.get("op") == "load" else "单块转写超时"
                 return {"ok": False, "timeout": True, "error": f"{action_label} (>{timeout_s:.0f}s)"}
             worker_thread.join(timeout=0.1)
 
         if err_box:
-            self.shutdown()
+            self.shutdown(force=True)
             raise err_box[0]
         return result_box
+
+    def _send_batch_command(
+        self,
+        proc: subprocess.Popen[str],
+        payload: dict[str, Any],
+        *,
+        activity_timeout_s: float,
+        cancel_event: threading.Event | None,
+        on_chunk_done: Callable[[dict[str, Any]], None],
+    ) -> dict[str, Any]:
+        line_queue: queue.Queue[tuple[str, Any]] = queue.Queue()
+
+        def _io() -> None:
+            try:
+                assert proc.stdin is not None and proc.stdout is not None
+                proc.stdin.write(json.dumps(payload, ensure_ascii=False) + "\n")
+                proc.stdin.flush()
+                while True:
+                    line = proc.stdout.readline()
+                    if not line:
+                        line_queue.put(("eof", proc.poll()))
+                        return
+                    msg = json.loads(line)
+                    line_queue.put(("msg", msg))
+                    event = msg.get("event")
+                    if event in ("batch_done", "batch_error") or (
+                        event is None and "ok" in msg
+                    ):
+                        return
+            except BaseException as exc:
+                line_queue.put(("err", exc))
+
+        reader = threading.Thread(target=_io, daemon=True)
+        reader.start()
+        last_activity = time.monotonic()
+        timeout_limit = max(1.0, float(activity_timeout_s))
+
+        while True:
+            if cancel_event is not None and cancel_event.is_set():
+                self.shutdown(force=True)
+                raise JobCancelledError("任务已取消")
+            if (time.monotonic() - last_activity) >= timeout_limit:
+                self._ensure_worker_stopped(force=True)
+                return {
+                    "ok": False,
+                    "timeout": True,
+                    "error": f"批量转写超时无响应 (>{timeout_limit:.0f}s)",
+                }
+            try:
+                kind, value = line_queue.get(timeout=0.1)
+            except queue.Empty:
+                if not reader.is_alive():
+                    self.shutdown(force=True)
+                    code_str = format_exit_code(proc.poll())
+                    raise FatalCudaError(
+                        f"ASR GPU 子进程异常中断（退出状态：{code_str}），请查看 logs/asr-worker-*.log。"
+                    ) from None
+                continue
+
+            if kind == "err":
+                self.shutdown(force=True)
+                raise value
+            if kind == "eof":
+                self.shutdown(force=True)
+                code_str = format_exit_code(value)
+                raise FatalCudaError(
+                    f"ASR GPU 子进程异常中断（退出状态：{code_str}），请查看 logs/asr-worker-*.log。"
+                )
+
+            msg = value
+            event = msg.get("event")
+            if event == "chunk_done":
+                last_activity = time.monotonic()
+                try:
+                    on_chunk_done(msg)
+                except BaseException:
+                    self.shutdown(force=True)
+                    raise
+                continue
+            return msg
 
     def transcribe_chunks(
         self,
@@ -451,7 +647,7 @@ class AsrWorkerManager:
                     on_stage("asr_transcribing", total, total)
                 return self._flatten_global_segments(chunks, global_map)
 
-        min_vram = int(snapshot.get("ASR_MIN_PHYSICAL_VRAM_MB", DEFAULT_MIN_PHYSICAL_VRAM_MB))
+        min_vram = int(snapshot.get("GPU_MIN_PHYSICAL_VRAM_MB", DEFAULT_MIN_PHYSICAL_VRAM_MB))
         selected_gpu = require_cuda_gpu(gpu_index=0, min_physical_vram_mb=min_vram, snapshot=snapshot)
         worker_gpu_index = (
             int(selected_gpu.index)
@@ -491,39 +687,95 @@ class AsrWorkerManager:
             )
 
         prompt = build_moss_prompt(
-            snapshot.raw("ASR_MOSS_PROMPT"),
-            snapshot.raw("ASR_MOSS_HOTWORDS"),
+            snapshot.raw("ASR_PROMPT"),
+            snapshot.raw("ASR_HOTWORDS"),
             source_lang=snapshot.asr_source_lang,
         )
-        timeout_s = float(snapshot.get("ASR_MOSS_TRANSCRIPTION_TIMEOUT_S", 600.0))
-        tok_per_s = float(snapshot.get("ASR_MOSS_DECODE_TOKENS_PER_SECOND", 22.0))
+        timeout_s = float(snapshot.get("ASR_TRANSCRIPTION_TIMEOUT_S", 600.0))
+        tok_per_s = float(snapshot.get("ASR_DECODE_TOKENS_PER_SECOND", 22.0))
         explicit_cap = snapshot.get("ASR_MAX_NEW_TOKENS")
-        rep_pen = float(snapshot.get("ASR_MOSS_REPETITION_PENALTY", 1.10))
-        rec_win = int(snapshot.get("ASR_MOSS_RECENT_REPEAT_WINDOW", 160))
-        rec_min = int(snapshot.get("ASR_MOSS_RECENT_REPEAT_MIN_COUNT", 5))
-        rec_pen = float(snapshot.get("ASR_MOSS_RECENT_REPEAT_PENALTY", 0.60))
+        rep_pen = float(snapshot.get("ASR_REPETITION_PENALTY", 1.10))
+        rec_win = int(snapshot.get("ASR_RECENT_REPEAT_WINDOW", 160))
+        rec_min = int(snapshot.get("ASR_RECENT_REPEAT_MIN_COUNT", 5))
+        rec_pen = float(snapshot.get("ASR_RECENT_REPEAT_PENALTY", 0.60))
 
         seams: list[dict[str, Any]] = pre_seams
         global_map = {}
 
         allow_non_amd_vk = allow_all_vulkan_discrete_devices(snapshot)
+        raw_asr_parallel = snapshot.get("ASR_PARALLEL", "auto")
+        base_key = (
+            str(runtime_dir),
+            str(model_path),
+            str(mmproj_path),
+            str(model_sha256 or "").lower(),
+            str(mmproj_sha256 or "").lower(),
+            int(worker_gpu_index),
+            bool(allow_non_amd_vk),
+        )
 
         with self.gpu.lease(
             "asr",
             cancel_event=cancel_event,
             timeout_s=float(snapshot.get("LOCAL_BACKEND_WAIT_TIMEOUT_S", 600.0)),
         ):
-            proc = self._ensure_worker_loaded(
-                runtime_dir,
-                model_path,
-                mmproj_path,
-                model_sha256=model_sha256,
-                mmproj_sha256=mmproj_sha256,
-                gpu_index=worker_gpu_index,
-                allow_non_amd_vulkan=allow_non_amd_vk,
-                cancel_event=cancel_event,
-                on_status=on_status,
+            reused = self._try_reuse_warm_worker(
+                base_key,
+                raw_parallel=raw_asr_parallel,
+                uncached_count=len(uncached),
             )
+            if reused is not None:
+                proc, asr_plan = reused
+            else:
+                # Evict any incompatible or cold-single warm ASR worker BEFORE probing VRAM
+                # so its memory is freed and not double-counted against the new concurrency plan.
+                with self._lock:
+                    had_old_worker = self._proc is not None and self._proc.poll() is None
+                if had_old_worker:
+                    self._ensure_worker_stopped()
+                plan_gpu = selected_gpu
+                if selected_gpu is not None and (had_old_worker or raw_asr_parallel == "auto"):
+                    refreshed = require_cuda_gpu(
+                        gpu_index=0, min_physical_vram_mb=min_vram, snapshot=snapshot
+                    )
+                    if refreshed is not None:
+                        plan_gpu = refreshed
+                asr_plan = plan_asr_concurrency(
+                    plan_gpu,
+                    raw_asr_parallel,
+                    model_path=model_path,
+                    mmproj_path=mmproj_path,
+                )
+                is_cold_single = False
+                if asr_plan.auto and asr_plan.parallel > 1 and len(uncached) <= 1:
+                    asr_plan = AsrConcurrencyPlan(
+                        parallel=1,
+                        n_ctx=DEFAULT_BASE_N_CTX,
+                        kv_unified=False,
+                        estimated_vram_mib=estimate_moss_vram_mib(
+                            1,
+                            DEFAULT_BASE_N_CTX,
+                            backend=str(getattr(plan_gpu, "backend", "cuda") or "cuda"),
+                        ),
+                        auto=True,
+                    )
+                    is_cold_single = True
+                proc = self._ensure_worker_loaded(
+                    runtime_dir,
+                    model_path,
+                    mmproj_path,
+                    model_sha256=model_sha256,
+                    mmproj_sha256=mmproj_sha256,
+                    gpu_index=worker_gpu_index,
+                    allow_non_amd_vulkan=allow_non_amd_vk,
+                    n_seq_max=asr_plan.parallel,
+                    n_ctx=asr_plan.n_ctx,
+                    kv_unified=asr_plan.kv_unified,
+                    auto_fallback_parallel=asr_plan.auto,
+                    cold_single=is_cold_single,
+                    cancel_event=cancel_event,
+                    on_status=on_status,
+                )
             if on_stage is not None:
                 on_stage("asr_transcribing", done_count, total)
 
@@ -552,6 +804,11 @@ class AsrWorkerManager:
                             mmproj_sha256=mmproj_sha256,
                             gpu_index=worker_gpu_index,
                             allow_non_amd_vulkan=allow_non_amd_vk,
+                            n_seq_max=1,
+                            n_ctx=DEFAULT_BASE_N_CTX,
+                            kv_unified=False,
+                            auto_fallback_parallel=False,
+                            cold_single=True,
                             cancel_event=cancel_event,
                         )
                     cmd_payload: dict[str, Any] = {
@@ -580,6 +837,7 @@ class AsrWorkerManager:
                         return (resp, "")
                     err_msg = str(resp.get("error") or "未知转写异常")
                     if resp.get("fatal_cuda") or is_fatal_cuda_error(RuntimeError(err_msg)):
+                        self.shutdown(force=True)
                         raise FatalCudaError(err_msg)
                     if resp.get("timeout"):
                         proc = None
@@ -600,8 +858,176 @@ class AsrWorkerManager:
             global_degraded_ranges: list[dict[str, Any]] = []
             degraded_empty_duration_s = 0.0
 
+            def _handle_chunk_result(ch: AudioChunkSpec, resp: dict[str, Any]) -> None:
+                nonlocal done_count, degraded_empty_duration_s
+                segs = list(resp.get("segments") or [])
+                trunc_flag = bool(resp.get("truncated_at_cap"))
+                loop_flag = bool(resp.get("loop_detected"))
+                used_enhanced_retry = bool(resp.get("used_enhanced_retry", False))
+
+                chunk_degraded_global: list[dict[str, Any]] = []
+                raw_ranges = resp.get("degraded_ranges")
+                if isinstance(raw_ranges, list):
+                    for rng in raw_ranges:
+                        if not isinstance(rng, dict):
+                            continue
+                        rs = round(
+                            max(ch.start_s, min(ch.end_s, ch.start_s + float(rng.get("start", 0.0)))),
+                            4,
+                        )
+                        re_ = round(
+                            max(rs, min(ch.end_s, ch.start_s + float(rng.get("end", ch.duration_s)))),
+                            4,
+                        )
+                        reason = str(
+                            rng.get("reason") or ("loop_detected" if loop_flag else "truncated_at_cap")
+                        )
+                        if reason not in ("loop_detected", "truncated_at_cap"):
+                            reason = "loop_detected" if loop_flag else "truncated_at_cap"
+                        chunk_degraded_global.append(
+                            {
+                                "start": rs,
+                                "end": re_,
+                                "reason": reason,
+                                "empty": bool(rng.get("empty", len(segs) == 0)),
+                            }
+                        )
+                elif trunc_flag or loop_flag:
+                    chunk_degraded_global.append(
+                        {
+                            "start": round(ch.start_s, 4),
+                            "end": round(ch.end_s, 4),
+                            "reason": "loop_detected" if loop_flag else "truncated_at_cap",
+                            "empty": len(segs) == 0,
+                        }
+                    )
+
+                chunk_empty_ranges = [r for r in chunk_degraded_global if r["empty"]]
+                chunk_empty_dur = sum(
+                    max(0.0, float(r["end"]) - float(r["start"])) for r in chunk_empty_ranges
+                )
+                degraded_empty_duration_s += chunk_empty_dur
+                global_degraded_ranges.extend(chunk_degraded_global)
+
+                if chunk_empty_ranges and degraded_empty_duration_s > max_allowed_empty_s + 1e-6:
+                    span_desc = "、".join(
+                        f"{_format_hms(r['start'])}–{_format_hms(r['end'])}"
+                        for r in chunk_empty_ranges
+                    )
+                    raise AppError(
+                        "ASR_CHUNK_FAILED",
+                        f"语音识别在 {span_desc} 持续截断或重复循环且未产出有效字幕，"
+                        f"累计异常空段 {degraded_empty_duration_s:.1f}s 已超过安全降级上限"
+                        "（全片 5% 且不超过 60s）。该异常分块未写入缓存，请检查音频或重试。",
+                    )
+
+                if resp.get("bisected") and not chunk_degraded_global:
+                    logger.warning(
+                        "ASR chunk %s (%.1fs) hit loop/cap and was recovered via automatic sub-chunk bisection (%d segments).",
+                        ch.index,
+                        ch.duration_s,
+                        len(segs),
+                    )
+
+                if chunk_empty_ranges:
+                    span_desc = "、".join(
+                        f"{_format_hms(r['start'])}–{_format_hms(r['end'])}"
+                        for r in chunk_empty_ranges
+                    )
+                    _emit_warning(
+                        f"语音识别存在未恢复区间：{span_desc} 经细分与重试后仍未能正常解码，"
+                        "已跳过该区间并继续处理（未写入缓存），其余字幕正常保留，建议检查对应时间段。"
+                    )
+                elif chunk_degraded_global:
+                    span_desc = "、".join(
+                        f"{_format_hms(r['start'])}–{_format_hms(r['end'])}"
+                        for r in chunk_degraded_global
+                    )
+                    _emit_warning(
+                        f"语音识别区间 {span_desc} 存在局部截断或循环，已保留有效片段（未写入缓存），建议复核该段字幕。"
+                    )
+
+                by_index[ch.index] = segs
+                if trunc_flag or loop_flag or chunk_degraded_global or used_enhanced_retry:
+                    logger.warning(
+                        "ASR chunk %s (%.1fs) ended with degraded/enhanced flag; skipping cache write (%d segments).",
+                        ch.index,
+                        ch.duration_s,
+                        len(segs),
+                    )
+                else:
+                    cache.put(sig, ch.pcm_sha256, segs)
+
+                done_count += 1
+                if on_stage is not None:
+                    on_stage("asr_transcribing", done_count, total)
+
             try:
-                for ch in uncached:
+                serial_queue: list[AudioChunkSpec] = list(uncached)
+                use_batch = (
+                    asr_plan.parallel > 1
+                    and self._loaded_parallel > 1
+                    and len(uncached) > 1
+                )
+                if use_batch:
+                    remaining_by_id: dict[int, AudioChunkSpec] = {ch.index: ch for ch in uncached}
+                    batch_items_payload: list[dict[str, Any]] = []
+                    for ch in uncached:
+                        item_entry: dict[str, Any] = {
+                            "item_id": int(ch.index),
+                            "wav_path": str(ch.wav_path),
+                            "duration_s": float(ch.duration_s),
+                            "max_new_tokens": int(
+                                compute_moss_max_new_tokens(
+                                    ch.duration_s,
+                                    explicit_cap=explicit_cap,
+                                    tokens_per_second=tok_per_s,
+                                )
+                            ),
+                        }
+                        if ch.start_frame is not None:
+                            item_entry["start_frame"] = int(ch.start_frame)
+                        if ch.end_frame is not None:
+                            item_entry["end_frame"] = int(ch.end_frame)
+                        batch_items_payload.append(item_entry)
+
+                    def _on_batch_chunk(msg: dict[str, Any]) -> None:
+                        item_id = int(msg["item_id"])
+                        ch_done = remaining_by_id.pop(item_id, None)
+                        if ch_done is not None:
+                            _handle_chunk_result(ch_done, msg)
+
+                    batch_resp = self._send_batch_command(
+                        proc,
+                        {
+                            "op": "transcribe_batch",
+                            "items": batch_items_payload,
+                            "prompt": prompt,
+                            "tokens_per_second": tok_per_s,
+                            "repetition_penalty": rep_pen,
+                            "recent_repeat_window": rec_win,
+                            "recent_repeat_min_count": rec_min,
+                            "recent_repeat_penalty": rec_pen,
+                        },
+                        activity_timeout_s=timeout_s,
+                        cancel_event=cancel_event,
+                        on_chunk_done=_on_batch_chunk,
+                    )
+                    if not batch_resp.get("ok"):
+                        err_msg = str(batch_resp.get("error") or "批量转写异常")
+                        if batch_resp.get("fatal_cuda") or is_fatal_cuda_error(RuntimeError(err_msg)):
+                            self.shutdown(force=True)
+                            raise FatalCudaError(err_msg)
+                        logger.warning(
+                            "ASR concurrent batch interrupted with %d remaining chunks, falling back to serial recovery: %s",
+                            len(remaining_by_id),
+                            err_msg,
+                        )
+                        self._ensure_worker_stopped()
+                        proc = None
+                    serial_queue = [ch for ch in uncached if ch.index in remaining_by_id]
+
+                for ch in serial_queue:
                     max_tokens = compute_moss_max_new_tokens(
                         ch.duration_s,
                         explicit_cap=explicit_cap,
@@ -623,108 +1049,7 @@ class AsrWorkerManager:
                             f"语音分块 #{ch.index + 1}（{ch.start_s:.1f}s–{ch.end_s:.1f}s）重试后仍转写失败：{err_msg}。"
                             "其余已完成分块已缓存，排查异常后可点击重试复用。",
                         )
-
-                    segs = list(resp.get("segments") or [])
-                    trunc_flag = bool(resp.get("truncated_at_cap"))
-                    loop_flag = bool(resp.get("loop_detected"))
-                    used_enhanced_retry = bool(resp.get("used_enhanced_retry", False))
-
-                    chunk_degraded_global: list[dict[str, Any]] = []
-                    raw_ranges = resp.get("degraded_ranges")
-                    if isinstance(raw_ranges, list):
-                        for rng in raw_ranges:
-                            if not isinstance(rng, dict):
-                                continue
-                            rs = round(
-                                max(ch.start_s, min(ch.end_s, ch.start_s + float(rng.get("start", 0.0)))),
-                                4,
-                            )
-                            re_ = round(
-                                max(rs, min(ch.end_s, ch.start_s + float(rng.get("end", ch.duration_s)))),
-                                4,
-                            )
-                            reason = str(
-                                rng.get("reason") or ("loop_detected" if loop_flag else "truncated_at_cap")
-                            )
-                            if reason not in ("loop_detected", "truncated_at_cap"):
-                                reason = "loop_detected" if loop_flag else "truncated_at_cap"
-                            chunk_degraded_global.append(
-                                {
-                                    "start": rs,
-                                    "end": re_,
-                                    "reason": reason,
-                                    "empty": bool(rng.get("empty", len(segs) == 0)),
-                                }
-                            )
-                    elif trunc_flag or loop_flag:
-                        chunk_degraded_global.append(
-                            {
-                                "start": round(ch.start_s, 4),
-                                "end": round(ch.end_s, 4),
-                                "reason": "loop_detected" if loop_flag else "truncated_at_cap",
-                                "empty": len(segs) == 0,
-                            }
-                        )
-
-                    chunk_empty_ranges = [r for r in chunk_degraded_global if r["empty"]]
-                    chunk_empty_dur = sum(
-                        max(0.0, float(r["end"]) - float(r["start"])) for r in chunk_empty_ranges
-                    )
-                    degraded_empty_duration_s += chunk_empty_dur
-                    global_degraded_ranges.extend(chunk_degraded_global)
-
-                    if chunk_empty_ranges and degraded_empty_duration_s > max_allowed_empty_s + 1e-6:
-                        span_desc = "、".join(
-                            f"{_format_hms(r['start'])}–{_format_hms(r['end'])}"
-                            for r in chunk_empty_ranges
-                        )
-                        raise AppError(
-                            "ASR_CHUNK_FAILED",
-                            f"语音识别在 {span_desc} 持续截断或重复循环且未产出有效字幕，"
-                            f"累计异常空段 {degraded_empty_duration_s:.1f}s 已超过安全降级上限"
-                            "（全片 5% 且不超过 60s）。该异常分块未写入缓存，请检查音频或重试。",
-                        )
-
-                    if resp.get("bisected") and not chunk_degraded_global:
-                        logger.warning(
-                            "ASR chunk %s (%.1fs) hit loop/cap and was recovered via automatic sub-chunk bisection (%d segments).",
-                            ch.index,
-                            ch.duration_s,
-                            len(segs),
-                        )
-
-                    if chunk_empty_ranges:
-                        span_desc = "、".join(
-                            f"{_format_hms(r['start'])}–{_format_hms(r['end'])}"
-                            for r in chunk_empty_ranges
-                        )
-                        _emit_warning(
-                            f"语音识别存在未恢复区间：{span_desc} 经细分与重试后仍未能正常解码，"
-                            "已跳过该区间并继续处理（未写入缓存），其余字幕正常保留，建议检查对应时间段。"
-                        )
-                    elif chunk_degraded_global:
-                        span_desc = "、".join(
-                            f"{_format_hms(r['start'])}–{_format_hms(r['end'])}"
-                            for r in chunk_degraded_global
-                        )
-                        _emit_warning(
-                            f"语音识别区间 {span_desc} 存在局部截断或循环，已保留有效片段（未写入缓存），建议复核该段字幕。"
-                        )
-
-                    by_index[ch.index] = segs
-                    if trunc_flag or loop_flag or chunk_degraded_global or used_enhanced_retry:
-                        logger.warning(
-                            "ASR chunk %s (%.1fs) ended with degraded/enhanced flag; skipping cache write (%d segments).",
-                            ch.index,
-                            ch.duration_s,
-                            len(segs),
-                        )
-                    else:
-                        cache.put(sig, ch.pcm_sha256, segs)
-
-                    done_count += 1
-                    if on_stage is not None:
-                        on_stage("asr_transcribing", done_count, total)
+                    _handle_chunk_result(ch, resp)
 
                 has_empty_degraded = any(r["empty"] for r in global_degraded_ranges)
                 has_any_valid_segment = any(
@@ -780,7 +1105,7 @@ class AsrWorkerManager:
                         cache.put(sig, str(item["pcm_sha256"]), seam_segs)
             finally:
                 _cleanup_seam_wavs(seams)
-                max_idle = float(snapshot.get("ASR_STAGE_WORKER_MAX_IDLE_S", 300.0))
+                max_idle = float(snapshot.get("ASR_WORKER_MAX_IDLE_S", 300.0))
                 self._schedule_idle_shutdown(max_idle)
 
         if out_degraded_ranges is not None and global_degraded_ranges:
@@ -1024,16 +1349,21 @@ def transcribe_audio_with_bisect(
     min_split_duration_s: float = _BISECT_MIN_DURATION_S,
     max_depth: int = _BISECT_MAX_DEPTH,
     _depth: int = 0,
+    initial_out: Any | None = None,
 ) -> dict[str, Any]:
     """Transcribe an audio array, automatically bisecting chunks that loop or hit token cap."""
-    out = engine.transcribe(
-        audio,
-        prompt,
-        max_new_tokens=int(max_new_tokens),
-        repetition_penalty=float(repetition_penalty),
-        recent_repeat_window=int(recent_repeat_window),
-        recent_repeat_min_count=int(recent_repeat_min_count),
-        recent_repeat_penalty=float(recent_repeat_penalty),
+    out = (
+        initial_out
+        if initial_out is not None
+        else engine.transcribe(
+            audio,
+            prompt,
+            max_new_tokens=int(max_new_tokens),
+            repetition_penalty=float(repetition_penalty),
+            recent_repeat_window=int(recent_repeat_window),
+            recent_repeat_min_count=int(recent_repeat_min_count),
+            recent_repeat_penalty=float(recent_repeat_penalty),
+        )
     )
     loop_hit = bool(getattr(out, "loop_detected", False)) or detect_moss_repetition_loop(out.text)
     degraded = bool(out.truncated_at_cap) or loop_hit
@@ -1182,7 +1512,7 @@ def transcribe_audio_with_bisect(
 
 def run_worker_stdio_loop() -> int:
     """Child process entrypoint executing `MossGgmlEngine` over JSON lines."""
-    from asr.moss_ggml_engine import MossGgmlEngine
+    from asr.moss_ggml_engine import MossBatchItem, MossGgmlEngine
     from core.media import load_wav_16k_float32
 
     engine: MossGgmlEngine | None = None
@@ -1191,6 +1521,7 @@ def run_worker_stdio_loop() -> int:
             line = raw_line.strip()
             if not line:
                 continue
+            op: Any = None
             try:
                 req = json.loads(line)
                 op = req.get("op")
@@ -1210,10 +1541,24 @@ def run_worker_stdio_loop() -> int:
                         runtime_dir=Path(req["runtime_dir"]),
                         model_path=Path(req["model_path"]),
                         mmproj_path=Path(req["mmproj_path"]),
+                        n_ctx=int(req.get("n_ctx", DEFAULT_BASE_N_CTX)),
+                        n_seq_max=int(req.get("n_seq_max", 1)),
+                        kv_unified=bool(req.get("kv_unified", False)),
+                        auto_fallback_parallel=bool(req.get("auto_fallback_parallel", False)),
                         gpu_device_index=int(req.get("gpu_index", 0)),
                         allow_non_amd_vulkan=bool(req.get("allow_non_amd_vulkan", False)),
                     )
-                    sys.stdout.write(json.dumps({"ok": True}) + "\n")
+                    sys.stdout.write(
+                        json.dumps(
+                            {
+                                "ok": True,
+                                "n_seq_max": int(engine.base_n_seq_max),
+                                "n_ctx": int(engine.base_n_ctx),
+                                "kv_unified": bool(engine.base_kv_unified),
+                            }
+                        )
+                        + "\n"
+                    )
                     sys.stdout.flush()
                     continue
 
@@ -1260,23 +1605,141 @@ def run_worker_stdio_loop() -> int:
                     sys.stdout.flush()
                     continue
 
+                if op == "transcribe_batch":
+                    if engine is None:
+                        raise RuntimeError("MOSS engine is not loaded")
+                    raw_items = list(req.get("items") or [])
+                    prompt_str = str(req["prompt"])
+                    tok_per_s = float(
+                        req.get("tokens_per_second", DEFAULT_MOSS_DECODE_TOKENS_PER_SECOND)
+                    )
+                    rep_pen = float(req.get("repetition_penalty", 1.10))
+                    rec_win = int(req.get("recent_repeat_window", 160))
+                    rec_min = int(req.get("recent_repeat_min_count", 5))
+                    rec_pen = float(req.get("recent_repeat_penalty", 0.60))
+
+                    meta_by_id: dict[int, dict[str, Any]] = {}
+                    batch_items: list[MossBatchItem] = []
+
+                    def _make_loader(entry_ref: dict[str, Any]) -> Callable[[], Any]:
+                        return lambda: load_wav_16k_float32(
+                            entry_ref["wav_path"],
+                            start_frame=entry_ref.get("start_frame"),
+                            end_frame=entry_ref.get("end_frame"),
+                        )
+
+                    for entry in raw_items:
+                        item_id = int(entry["item_id"])
+                        meta_by_id[item_id] = entry
+                        batch_items.append(
+                            MossBatchItem(
+                                item_id=item_id,
+                                prompt=prompt_str,
+                                max_new_tokens=int(entry["max_new_tokens"]),
+                                audio_loader=_make_loader(entry),
+                                repetition_penalty=rep_pen,
+                                recent_repeat_window=rec_win,
+                                recent_repeat_min_count=rec_min,
+                                recent_repeat_penalty=rec_pen,
+                            )
+                        )
+
+                    needs_bisect: list[tuple[dict[str, Any], Any]] = []
+
+                    def _emit_chunk_done(item_id: int, res_dict: dict[str, Any]) -> None:
+                        sys.stdout.write(
+                            json.dumps(
+                                {
+                                    "event": "chunk_done",
+                                    "ok": True,
+                                    "item_id": item_id,
+                                    "raw_text": res_dict["raw_text"],
+                                    "segments": res_dict["segments"],
+                                    "truncated_at_cap": res_dict["truncated_at_cap"],
+                                    "loop_detected": res_dict["loop_detected"],
+                                    "generated_tokens": res_dict["generated_tokens"],
+                                    "bisected": res_dict["bisected"],
+                                    "degraded_ranges": res_dict["degraded_ranges"],
+                                    "used_enhanced_retry": res_dict["used_enhanced_retry"],
+                                },
+                                ensure_ascii=False,
+                            )
+                            + "\n"
+                        )
+                        sys.stdout.flush()
+
+                    def _on_first_pass_done(
+                        item_id: int,
+                        out: Any,
+                        *,
+                        _meta: dict[int, dict[str, Any]] = meta_by_id,
+                        _bisect: list[tuple[dict[str, Any], Any]] = needs_bisect,
+                    ) -> None:
+                        entry_ref = _meta[item_id]
+                        dur_s = float(entry_ref.get("duration_s") or 0.0)
+                        loop_hit = bool(getattr(out, "loop_detected", False)) or detect_moss_repetition_loop(
+                            out.text
+                        )
+                        if bool(out.truncated_at_cap) or loop_hit:
+                            _bisect.append((entry_ref, out))
+                            return
+                        segments = _extract_segments_from_decode(out, dur_s, loop_detected=False)
+                        _emit_chunk_done(
+                            item_id,
+                            {
+                                "raw_text": out.text,
+                                "segments": segments,
+                                "truncated_at_cap": False,
+                                "loop_detected": False,
+                                "generated_tokens": int(out.generated_tokens),
+                                "bisected": False,
+                                "degraded_ranges": [],
+                                "used_enhanced_retry": False,
+                            },
+                        )
+
+                    engine.transcribe_batch(batch_items, on_item_done=_on_first_pass_done)
+
+                    for entry_ref, initial_out in needs_bisect:
+                        audio = load_wav_16k_float32(
+                            entry_ref["wav_path"],
+                            start_frame=entry_ref.get("start_frame"),
+                            end_frame=entry_ref.get("end_frame"),
+                        )
+                        dur_s = float(entry_ref.get("duration_s") or (len(audio) / 16000.0))
+                        res = transcribe_audio_with_bisect(
+                            engine,
+                            audio,
+                            duration_s=dur_s,
+                            prompt=prompt_str,
+                            max_new_tokens=int(entry_ref["max_new_tokens"]),
+                            tokens_per_second=tok_per_s,
+                            repetition_penalty=rep_pen,
+                            recent_repeat_window=rec_win,
+                            recent_repeat_min_count=rec_min,
+                            recent_repeat_penalty=rec_pen,
+                            initial_out=initial_out,
+                        )
+                        _emit_chunk_done(int(entry_ref["item_id"]), res)
+
+                    sys.stdout.write(json.dumps({"event": "batch_done", "ok": True}) + "\n")
+                    sys.stdout.flush()
+                    continue
+
                 sys.stdout.write(
                     json.dumps({"ok": False, "error": f"Unknown op: {op!r}"}) + "\n"
                 )
                 sys.stdout.flush()
             except Exception as exc:
                 fatal = is_fatal_cuda_error(exc)
-                sys.stdout.write(
-                    json.dumps(
-                        {
-                            "ok": False,
-                            "fatal_cuda": fatal,
-                            "error": f"{type(exc).__name__}: {exc}",
-                        },
-                        ensure_ascii=False,
-                    )
-                    + "\n"
-                )
+                err_envelope: dict[str, Any] = {
+                    "ok": False,
+                    "fatal_cuda": fatal,
+                    "error": f"{type(exc).__name__}: {exc}",
+                }
+                if op == "transcribe_batch":
+                    err_envelope["event"] = "batch_error"
+                sys.stdout.write(json.dumps(err_envelope, ensure_ascii=False) + "\n")
                 sys.stdout.flush()
     finally:
         if engine is not None:

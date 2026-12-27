@@ -290,6 +290,9 @@ def _clear_windows_hidden_attr(path: Path) -> None:
         pass
 
 
+clear_windows_hidden_attr = _clear_windows_hidden_attr
+
+
 def _infer_archive_forbidden_dir(gen_dir: Path, forbidden_dir: Path | None) -> Path:
     if forbidden_dir is not None:
         return Path(forbidden_dir).expanduser().resolve()
@@ -386,25 +389,20 @@ def write_srt_with_policy(
             pass
 
 
-def reexport_from_generation(
+def render_srt_from_generation(
     gen_dir: Path,
     *,
     mode: str,
-    target_srt_path: Path,
     target_lang: str | None = None,
-    on_exists: str = "overwrite",
-    protected_norms: set[str] | None = None,
-    reserved_output_norms: set[str] | None = None,
     strip_punctuation: bool = False,
     source_lang: str | None = None,
-    forbidden_dir: Path | None = None,
-) -> tuple[Path, int]:
-    """Re-format and atomically export a verified generation archive in `zh` / `bilingual` / `ja_only` mode."""
+) -> tuple[str, int, str, str]:
+    """Load a verified archive and render SRT text for `zh` / `bilingual` / `ja_only`.
+
+    Returns `(srt_content, exported_cues, effective_target_lang, effective_source_lang)`.
+    """
     if mode not in ("zh", "bilingual", "ja_only"):
         raise AppError("INVALID_MODE", f"不支持的导出模式：{mode}")
-    eff_forbidden = _infer_archive_forbidden_dir(gen_dir, forbidden_dir)
-    if Path(target_srt_path).expanduser().resolve().is_relative_to(eff_forbidden):
-        raise AppError("INVALID_OUTPUT_PATH", "目标输出路径不能指向程序内部归档目录。")
     _manifest, archive = load_verified_bilingual_archive(gen_dir)
     raw_cues = archive.get("cues") or []
     meta = archive.get("metadata") if isinstance(archive.get("metadata"), dict) else {}
@@ -429,7 +427,7 @@ def reexport_from_generation(
     if mode != "ja_only" and not any(t.strip() for t in translations):
         raise AppError(
             "NO_TRANSLATION_IN_ARCHIVE",
-            "该任务归档中仅包含日文原文，暂无译文，请先使用「重新翻译」。",
+            "该任务归档中仅包含原文，暂无译文，请先使用「重新翻译」。",
         )
 
     eff_lang = (target_lang or str(meta.get("target_lang") or "")).strip() or "简体中文"
@@ -447,6 +445,35 @@ def reexport_from_generation(
         source_lang=eff_source_lang,
     )
     exported_cues = sum(1 for r in records if r.get("exported"))
+    return (srt_content, exported_cues, eff_lang, eff_source_lang)
+
+
+def reexport_from_generation(
+    gen_dir: Path,
+    *,
+    mode: str,
+    target_srt_path: Path,
+    target_lang: str | None = None,
+    on_exists: str = "overwrite",
+    protected_norms: set[str] | None = None,
+    reserved_output_norms: set[str] | None = None,
+    strip_punctuation: bool = False,
+    source_lang: str | None = None,
+    forbidden_dir: Path | None = None,
+) -> tuple[Path, int]:
+    """Re-format and atomically export a verified generation archive in `zh` / `bilingual` / `ja_only` mode."""
+    if mode not in ("zh", "bilingual", "ja_only"):
+        raise AppError("INVALID_MODE", f"不支持的导出模式：{mode}")
+    eff_forbidden = _infer_archive_forbidden_dir(gen_dir, forbidden_dir)
+    if Path(target_srt_path).expanduser().resolve().is_relative_to(eff_forbidden):
+        raise AppError("INVALID_OUTPUT_PATH", "目标输出路径不能指向程序内部归档目录。")
+    srt_content, exported_cues, _eff_lang, _eff_src = render_srt_from_generation(
+        gen_dir,
+        mode=mode,
+        target_lang=target_lang,
+        strip_punctuation=strip_punctuation,
+        source_lang=source_lang,
+    )
     try:
         actual_dest = write_srt_with_policy(
             srt_content.encode("utf-8"),
@@ -562,6 +589,7 @@ def publish_job_outputs(
                 "run_id": run_id,
                 "mode": mode,
                 "target_lang": target_lang,
+                **({"source_lang": source_lang} if source_lang else {}),
                 "cue_count": exported_cues,
                 **(metadata or {}),
             },

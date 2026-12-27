@@ -59,9 +59,9 @@ def _cache_model_identity(
     resolved_model_path: Path | None = None,
 ) -> str:
     if backend == "llamacpp":
-        repo = str(snapshot.get("LLAMACPP_MODEL_REPO"))
-        model_file = str(snapshot.get("LLAMACPP_MODEL_FILE"))
-        explicit = snapshot.raw("LLAMACPP_GGUF_PATH").strip()
+        repo = str(snapshot.get("LOCAL_TRANSLATION_MODEL_REPO"))
+        model_file = str(snapshot.get("LOCAL_TRANSLATION_MODEL_FILE"))
+        explicit = snapshot.raw("LOCAL_TRANSLATION_GGUF_PATH").strip()
         target = resolved_model_path
         if target is None:
             ready, found = check_gguf_ready(paths, repo, (model_file,), (explicit,))
@@ -242,8 +242,8 @@ class SubtitleTranslator:
                         glossary_entries=glossary_entries,
                         local_base_url=endpoint.base_url,
                         workers=max(1, endpoint.plan.parallel),
-                        batch_size=int(snapshot.get("LLAMACPP_TRANSLATION_BATCH_SIZE", 12)),
-                        max_source_chars=int(snapshot.get("LLAMACPP_BATCH_MAX_SOURCE_CHARS", 1200)),
+                        batch_size=int(snapshot.get("LOCAL_TRANSLATION_BATCH_SIZE", 12)),
+                        max_source_chars=int(snapshot.get("LOCAL_TRANSLATION_BATCH_MAX_SOURCE_CHARS", 1200)),
                         ctx_per_slot=endpoint.plan.ctx_per_slot,
                         cancel_event=cancel_event,
                         on_stage=on_stage,

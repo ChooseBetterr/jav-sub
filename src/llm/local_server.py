@@ -163,9 +163,9 @@ class LlamaServerManager:
         (model_path,) = resolve_gguf_files(
             self.paths,
             snapshot,
-            str(snapshot.get("LLAMACPP_MODEL_REPO")),
-            (str(snapshot.get("LLAMACPP_MODEL_FILE")),),
-            (snapshot.raw("LLAMACPP_GGUF_PATH"),),
+            str(snapshot.get("LOCAL_TRANSLATION_MODEL_REPO")),
+            (str(snapshot.get("LOCAL_TRANSLATION_MODEL_FILE")),),
+            (snapshot.raw("LOCAL_TRANSLATION_GGUF_PATH"),),
             file_labels=("本地翻译模型",),
             cancel_event=cancel_event,
             on_status=on_status,
@@ -177,10 +177,10 @@ class LlamaServerManager:
         desired_key = (
             str(server_exe),
             str(model_path),
-            snapshot.get("LLAMACPP_CTX_SIZE"),
-            snapshot.get("LLAMACPP_PARALLEL"),
-            snapshot.get("LLAMACPP_N_GPU_LAYERS"),
-            int(snapshot.get("LLAMACPP_TRANSLATION_BATCH_SIZE", 12)) <= 1,
+            snapshot.get("LOCAL_TRANSLATION_CTX_SIZE"),
+            snapshot.get("LOCAL_TRANSLATION_PARALLEL"),
+            snapshot.get("LOCAL_TRANSLATION_N_GPU_LAYERS"),
+            int(snapshot.get("LOCAL_TRANSLATION_BATCH_SIZE", 12)) <= 1,
             is_vulkan,
             backend_pref,
         )
@@ -212,7 +212,7 @@ class LlamaServerManager:
         )
         spec = runtime_spec_for_backend("vulkan" if is_vulkan else "cuda")
         port = _pick_ephemeral_port()
-        ngl = int(snapshot.get("LLAMACPP_N_GPU_LAYERS", 999))
+        ngl = int(snapshot.get("LOCAL_TRANSLATION_N_GPU_LAYERS", 999))
 
         cmd = [
             str(server_exe),
@@ -269,7 +269,7 @@ class LlamaServerManager:
             log_fh.close()
 
         base_url = f"http://127.0.0.1:{port}"
-        startup_timeout = float(snapshot.get("LLAMACPP_STARTUP_TIMEOUT_S", 300.0))
+        startup_timeout = float(snapshot.get("LOCAL_TRANSLATION_STARTUP_TIMEOUT_S", 300.0))
         deadline = time.monotonic() + startup_timeout
 
         try:

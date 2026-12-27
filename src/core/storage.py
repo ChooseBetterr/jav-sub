@@ -594,9 +594,9 @@ def build_storage_protection(
     if asr_repo and not active_in_managed and not asr_both_explicit:
         protected_repos.add(asr_repo.lower())
 
-    llm_repo = str(snapshot.get("LLAMACPP_MODEL_REPO", "") or "").strip()
-    llm_file = str(snapshot.get("LLAMACPP_MODEL_FILE", "") or "").strip()
-    llm_explicit = str(snapshot.raw("LLAMACPP_GGUF_PATH", "") or "").strip()
+    llm_repo = str(snapshot.get("LOCAL_TRANSLATION_MODEL_REPO", "") or "").strip()
+    llm_file = str(snapshot.get("LOCAL_TRANSLATION_MODEL_FILE", "") or "").strip()
+    llm_explicit = str(snapshot.raw("LOCAL_TRANSLATION_GGUF_PATH", "") or "").strip()
     if llm_repo and not llm_explicit:
         protected_repos.add(llm_repo.lower())
     if llm_explicit:
@@ -1204,6 +1204,20 @@ def _build_category_plans(
                 temp_rules.append(_ScopedRule(ep, paths.jobs_tmp_dir, "all_rm_root"))
         except OSError:
             pass
+    if paths.mux_tmp_dir.is_dir() and not has_reparse_point_between(paths.mux_tmp_dir, workspace_root=paths.root):
+        mux_idle = True
+        try:
+            from filelock import FileLock, Timeout
+
+            probe_lock = FileLock(str(paths.mux_lock_path), timeout=0.0)
+            probe_lock.acquire()
+            probe_lock.release()
+        except Timeout:
+            mux_idle = False
+        except OSError:
+            pass
+        if mux_idle:
+            temp_rules.append(_ScopedRule(paths.mux_tmp_dir, paths.mux_tmp_dir, "all_keep_root"))
     pending_update = paths.updates_tmp_dir / "pending-update.json"
     if (
         paths.updates_tmp_dir.is_dir()

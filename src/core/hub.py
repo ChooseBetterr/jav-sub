@@ -1783,7 +1783,7 @@ def start_llama_runtime_prefetch(
                 ready, _ = check_llama_runtime_ready(paths, snapshot, backend=spec.backend)
                 if ready:
                     return
-                min_vram = int(snapshot.get("ASR_MIN_PHYSICAL_VRAM_MB", DEFAULT_MIN_PHYSICAL_VRAM_MB))
+                min_vram = int(snapshot.get("GPU_MIN_PHYSICAL_VRAM_MB", DEFAULT_MIN_PHYSICAL_VRAM_MB))
                 if (
                     not detected_gpus
                     or detected_gpus[0].total_mb < min_vram

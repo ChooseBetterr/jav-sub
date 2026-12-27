@@ -43,18 +43,20 @@ def compute_asr_signature(
         "mmproj_sha256": str(mmproj_sha256 or "").strip().lower(),
         "gguf_path": snapshot.raw("ASR_GGUF_PATH"),
         "mmproj_path": snapshot.raw("ASR_MMPROJ_PATH"),
-        "prompt": snapshot.raw("ASR_MOSS_PROMPT"),
-        "hotwords": snapshot.raw("ASR_MOSS_HOTWORDS"),
+        "prompt": snapshot.raw("ASR_PROMPT"),
+        "hotwords": snapshot.raw("ASR_HOTWORDS"),
         "max_new_tokens": snapshot.raw("ASR_MAX_NEW_TOKENS"),
-        "tok_per_s": snapshot.get("ASR_MOSS_DECODE_TOKENS_PER_SECOND"),
-        "rep_pen": snapshot.get("ASR_MOSS_REPETITION_PENALTY"),
-        "rec_win": snapshot.get("ASR_MOSS_RECENT_REPEAT_WINDOW"),
-        "rec_min": snapshot.get("ASR_MOSS_RECENT_REPEAT_MIN_COUNT"),
-        "rec_pen": snapshot.get("ASR_MOSS_RECENT_REPEAT_PENALTY"),
+        "tok_per_s": snapshot.get("ASR_DECODE_TOKENS_PER_SECOND"),
+        "rep_pen": snapshot.get("ASR_REPETITION_PENALTY"),
+        "rec_win": snapshot.get("ASR_RECENT_REPEAT_WINDOW"),
+        "rec_min": snapshot.get("ASR_RECENT_REPEAT_MIN_COUNT"),
+        "rec_pen": snapshot.get("ASR_RECENT_REPEAT_PENALTY"),
     }
     source_lang = snapshot.asr_source_lang
     if source_lang:
         payload["source_lang"] = source_lang
+    if snapshot.get("ASR_PARALLEL") == 1:
+        payload["asr_serial"] = True
     encoded = json.dumps(payload, sort_keys=True, ensure_ascii=False).encode("utf-8")
     return hashlib.blake2b(encoded, digest_size=12).hexdigest()
 

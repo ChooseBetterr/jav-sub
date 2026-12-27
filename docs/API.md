@@ -55,7 +55,7 @@
 3. `models status --json` / `models prepare --json`：检查并按需预下载运行库、语音识别模型与本地翻译模型。
 4. `run <视频或目录> --dry-run --json`：预演目录展开、输出路径、冲突策略与单次覆盖参数，确认无误后去掉 `--dry-run` 正式执行。
 5. `jobs subtitles <job_id> --json`：读取已完成任务经 SHA-256 校验的结构化双语字幕（与 `GET /api/jobs/{job_id}/subtitles` 返回完全一致的 `schema_version: 1` 格式）。
-6. `jobs reexport` / `jobs retranslate`：基于内部归档零显卡重新排版导出，或跳过识别按新参数重译。
+6. `jobs reexport` / `jobs mux` / `jobs retranslate`：基于内部归档零显卡重新排版导出 SRT、无损封装 MKV 软字幕，或跳过识别按新参数重译。
 
 ### `run`：批处理视频、目录与 SRT
 
@@ -97,7 +97,7 @@
 | `--max-workers <并发数>` | 覆盖 API 并发请求数 |
 | `--asr-repo` / `--asr-model` / `--asr-mmproj` | 单次覆盖 ASR 仓库、主模型文件名或本地 GGUF 路径与音频投影 |
 | `--asr-prompt <文本>` / `--hotwords <文本>` | 单次覆盖 ASR 提示词或热词提示 |
-| `--model <模型名或路径>` | 单次覆盖翻译模型（API 对应 `LLM_MODEL_NAME`，本地对应 `LLAMACPP_MODEL_FILE` 或 `LLAMACPP_GGUF_PATH`） |
+| `--model <模型名或路径>` | 单次覆盖翻译模型（API 对应 `LLM_MODEL_NAME`，本地对应 `LOCAL_TRANSLATION_MODEL_FILE` 或 `LOCAL_TRANSLATION_GGUF_PATH`） |
 | `--style <文本>` | 单次覆盖翻译风格指令 |
 | `--glossary <文本>` / `--glossary-file <路径>` | 单次传入或从 UTF-8 文件加载词汇表 |
 | `--filter-vocalisations` / `--no-filter-vocalisations` | 单次开启或关闭过滤纯喘息与语气词 |
@@ -135,6 +135,10 @@
 # 基于内部归档重新排版并导出 SRT（无需 GPU；未传 --on-exists 时，沿用原路径覆盖，新路径自动编号另存）
 .\jav-sub-cli.cmd jobs reexport <job_id> --mode bilingual --strip-punctuation --output D:\subs\sample-a.bi.srt --json
 
+# 基于内部归档无损封装 MKV 软字幕（音视频零重编码，不覆盖原视频；支持 zh / bilingual / ja_only / dual 译文+原文双轨）
+.\jav-sub-cli.cmd jobs mux <job_id> --mode dual --json
+.\jav-sub-cli.cmd jobs mux <job_id> --mode zh --output-dir D:\mkv --dry-run --json
+
 # 跳过语音识别，按新参数重新翻译已有归档（自动继承归档源语言，未传 --on-exists 时新路径自动编号另存）
 .\jav-sub-cli.cmd jobs retranslate <job_id> --mode zh --target-lang English --json
 ```
@@ -159,7 +163,7 @@
 ### `--json` 输出、错误信封与退出码
 
 - **流式 JSONL 命令**（`run`、`jobs retranslate`、`models prepare`，不含 `--dry-run`）：每行输出一条 UTF-8 JSON 事件（`log` / `job` 等），结束时输出一条 `kind: "summary"` 汇总记录；若前置校验或执行中断，输出 `{"kind": "error", "ok": false, "code": "...", "message": "..."}`。
-- **单对象 JSON 命令**（`doctor`、`config`、`jobs list/show/subtitles/reexport`、`models status`、`storage` 以及 `--dry-run`）：输出单个 UTF-8 JSON 对象；参数解析失败或业务校验失败时同样向标准输出返回 `{"ok": false, "code": "...", "message": "..."}`，便于脚本统一解析。
+- **单对象 JSON 命令**（`doctor`、`config`、`jobs list/show/subtitles/reexport/mux`、`models status`、`storage` 以及 `--dry-run`）：输出单个 UTF-8 JSON 对象；参数解析失败或业务校验失败时同样向标准输出返回 `{"ok": false, "code": "...", "message": "..."}`，便于脚本统一解析。
 - 常用退出码：
 
 | 退出码 | 含义 |
@@ -189,6 +193,8 @@
 | `GET /api/jobs/{job_id}` | 查询单个任务详情（已删除返回 `410`，不存在返回 `404`） |
 | `GET /api/jobs/{job_id}/subtitles` | 读取已完成任务经 SHA-256 校验的结构化双语字幕（详见下文） |
 | `POST /api/jobs/{job_id}/reexport` | 基于内部归档以指定 `mode` / `output_dir` 重新导出 SRT |
+| `POST /api/jobs/{job_id}/mux` | 基于内部归档启动单槽后台 MKV 软字幕封装（音视频零重编码，支持 `zh` / `bilingual` / `ja_only` / `dual`） |
+| `GET /api/mux/status` / `POST /api/mux/cancel` | 查询当前 MKV 封装进度状态或取消进行中的封装 |
 | `POST /api/jobs/{job_id}/retranslate` | 基于内部归档跳过识别，按当前翻译设置新建重译任务 |
 | `POST /api/jobs/{job_id}/retry` | 重试失败、导出失败或已取消的任务 |
 | `POST /api/jobs/{job_id}/move-next` | 将排队中或已暂停的任务提前到队首 |

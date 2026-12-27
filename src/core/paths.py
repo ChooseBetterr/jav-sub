@@ -131,7 +131,7 @@ def read_app_version(root: Path | None = None) -> str:
             return match.group(1).strip()
     except OSError:
         pass
-    return "1.1.12"
+    return "1.1.13"
 
 
 @dataclass(frozen=True)
@@ -216,6 +216,14 @@ class WorkspacePaths:
     @property
     def launcher_tmp_dir(self) -> Path:
         return self.tmp_dir / "launcher"
+
+    @property
+    def mux_tmp_dir(self) -> Path:
+        return self.tmp_dir / "mux"
+
+    @property
+    def mux_lock_path(self) -> Path:
+        return self.web_cache_dir / "mux.lock"
 
     @property
     def bin_dir(self) -> Path:

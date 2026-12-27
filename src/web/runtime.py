@@ -11,7 +11,17 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Callable
 
-from core.errors import AppError, OutputConflictError
+from core.errors import AppError, JobCancelledError, OutputConflictError
+from core.mux import (
+    VALID_MUX_MODES,
+    PreparedMuxTracks,
+    acquire_mux_slot,
+    check_mux_disk_space,
+    compute_mux_output_mkv_path,
+    prepare_mux_tracks_from_generation,
+    run_mkv_mux,
+    validate_mux_inputs,
+)
 
 logger = logging.getLogger(__name__)
 from core.events import AppEvent, EventBus
@@ -101,6 +111,25 @@ class WebRuntime:
         self._storage_seq = 0
         self._storage_last_result: dict[str, Any] | None = None
         self._storage_thread: threading.Thread | None = None
+        self._mux_lock = threading.Lock()
+        self._mux_active = False
+        self._mux_thread: threading.Thread | None = None
+        self._mux_cancel_event: threading.Event | None = None
+        self._mux_seq = 0
+        self._mux_state: dict[str, Any] = {
+            "seq": 0,
+            "state": "idle",
+            "mux_id": "",
+            "job_id": "",
+            "video_name": "",
+            "mode": "",
+            "progress": 0.0,
+            "output_path": "",
+            "output_name": "",
+            "track_labels": [],
+            "message": "",
+            "error": "",
+        }
         self.preserved_job_ids: set[str] | None = None
         self._closed = False
         self._shutdown_done = False
@@ -160,7 +189,14 @@ class WebRuntime:
             for ev in self._cancel_events.values():
                 ev.set()
             self._queue_cv.notify_all()
+        with self._mux_lock:
+            mux_ev = self._mux_cancel_event
+            mux_t = self._mux_thread
+        if mux_ev is not None:
+            mux_ev.set()
         self._worker_thread.join(timeout=4.0)
+        if mux_t is not None and mux_t.is_alive():
+            mux_t.join(timeout=4.0)
         storage_t = self._storage_thread
         if storage_t is not None and storage_t.is_alive():
             storage_t.join(timeout=4.0)
@@ -188,6 +224,8 @@ class WebRuntime:
     def _can_start_update(self) -> tuple[bool, str]:
         if self._storage_cleaning:
             return (False, "正在清理存储空间，请等待完成后再更新。")
+        if self.is_mux_running():
+            return (False, "正在封装 MKV 软字幕，请等待完成或取消后再更新。")
         if self.store.has_active_jobs():
             return (False, "队列中仍有未结束的任务，请完成或取消后再更新。")
         if self.instance_lock is not None and self.instance_lock.active_peer_count() > 0:
@@ -524,6 +562,252 @@ class WebRuntime:
                 "cue_count": cue_count,
             }
 
+    def is_mux_running(self) -> bool:
+        with self._mux_lock:
+            return bool(self._mux_active)
+
+    def mux_status(self) -> dict[str, Any]:
+        with self._mux_lock:
+            return dict(self._mux_state)
+
+    def _update_mux_state(self, seq: int, **fields: Any) -> dict[str, Any]:
+        with self._mux_lock:
+            if self._mux_seq != seq:
+                return dict(self._mux_state)
+            self._mux_state.update(fields)
+            snap = dict(self._mux_state)
+        self.event_bus.publish(AppEvent(kind="mux", stage=str(snap.get("state") or ""), extra={"mux": snap}))
+        return snap
+
+    def start_mux_job(
+        self,
+        job_id: str,
+        *,
+        mode: str = "",
+        output_dir: str = "",
+    ) -> dict[str, Any]:
+        """Atomically reserve the single-slot mux gate, prepare SRT tracks, then run async MKV mux."""
+        with self._mux_lock:
+            if self._mux_active:
+                raise AppError("MUX_BUSY", "当前已有 MKV 软字幕封装任务正在进行，请等待完成或取消后再试。")
+            self._mux_active = True
+
+        prepared: PreparedMuxTracks | None = None
+        published_seq: int | None = None
+        handed_off = False
+        try:
+            # Fast-fail if another process (e.g. CLI `jobs mux`) currently holds the cross-process mux slot.
+            with acquire_mux_slot(self.paths, timeout_s=0.05):
+                pass
+
+            with self._archive_read_guard("正在清理存储空间，请等待完成后再封装 MKV。"):
+                job, _, _, _ = self.store.get_job(job_id)
+                if job is None:
+                    raise KeyError(job_id)
+                if job["status"] != "done":
+                    raise AppError("JOB_NOT_DONE", "仅已完成的任务支持封装 MKV 软字幕。")
+                gen_str = str(job.get("generation_dir") or "").strip()
+                if not gen_str:
+                    raise AppError("CORRUPT_GENERATION", "该任务未关联内部归档，无法封装 MKV。")
+
+                orig_mode = str(job.get("mode") or "zh")
+                eff_mode = str(mode or "").strip() or orig_mode
+                if eff_mode not in VALID_MUX_MODES:
+                    raise AppError("INVALID_MODE", f"不支持的封装模式：{eff_mode}")
+
+                out_dir_clean = str(output_dir or "").strip()
+                if out_dir_clean:
+                    out_dir_p = Path(out_dir_clean).expanduser()
+                    if out_dir_p.is_file():
+                        raise ValueError(f"输出目录不能是已有文件：{out_dir_clean}")
+
+                orig_video = Path(job["video_path"]).expanduser().resolve()
+                orig_lang = str(job.get("target_lang") or "简体中文")
+                orig_kind = str(job.get("job_kind") or "video")
+                target_mkv = compute_mux_output_mkv_path(orig_video, out_dir_clean)
+                src_video, dest_mkv, src_size = validate_mux_inputs(
+                    orig_video,
+                    target_mkv,
+                    forbidden_dir=self.paths.outputs_dir,
+                    job_kind=orig_kind,
+                )
+                check_mux_disk_space(dest_mkv.parent, src_size)
+
+                prepared = prepare_mux_tracks_from_generation(
+                    self.paths,
+                    Path(gen_str),
+                    mode=eff_mode,
+                    target_lang=orig_lang,
+                    strip_punctuation=self.settings.current().strip_punctuation,
+                )
+
+            cancel_ev = threading.Event()
+            with self._mux_lock:
+                self._mux_seq += 1
+                seq = self._mux_seq
+                published_seq = seq
+                self._mux_cancel_event = cancel_ev
+                self._mux_state = {
+                    "seq": seq,
+                    "state": "running",
+                    "mux_id": prepared.mux_id,
+                    "job_id": job_id,
+                    "video_name": src_video.name,
+                    "mode": eff_mode,
+                    "progress": 0.0,
+                    "output_path": "",
+                    "output_name": dest_mkv.name,
+                    "track_labels": [t.title for t in prepared.tracks],
+                    "message": f"正在无损封装 MKV（{' + '.join(t.title for t in prepared.tracks)}）...",
+                    "error": "",
+                }
+                worker = threading.Thread(
+                    target=self._run_mux_worker,
+                    args=(seq, src_video, prepared, dest_mkv, cancel_ev),
+                    name=f"mkv-mux-{prepared.mux_id}",
+                    daemon=True,
+                )
+                self._mux_thread = worker
+                snap = dict(self._mux_state)
+
+            self.event_bus.publish(AppEvent(kind="mux", stage="running", extra={"mux": snap}))
+            self.event_bus.publish(
+                AppEvent(
+                    kind="log",
+                    message=f"[{src_video.name}] 开始无损封装 MKV（{' + '.join(t.title for t in prepared.tracks)}）...",
+                    level="info",
+                )
+            )
+            worker.start()
+            handed_off = True
+            return snap
+        except BaseException as exc:
+            if not handed_off:
+                if prepared is not None:
+                    shutil.rmtree(prepared.stage_dir, ignore_errors=True)
+                err_snap: dict[str, Any] | None = None
+                with self._mux_lock:
+                    self._mux_active = False
+                    self._mux_cancel_event = None
+                    if published_seq is not None and self._mux_seq == published_seq:
+                        err_msg = str(exc) or type(exc).__name__
+                        self._mux_state.update(
+                            state="error",
+                            message=f"启动 MKV 封装失败：{err_msg}",
+                            error=err_msg,
+                        )
+                        err_snap = dict(self._mux_state)
+                if err_snap is not None:
+                    self.event_bus.publish(AppEvent(kind="mux", stage="error", extra={"mux": err_snap}))
+            raise
+
+    def _run_mux_worker(
+        self,
+        seq: int,
+        src_video: Path,
+        prepared: PreparedMuxTracks,
+        dest_mkv: Path,
+        cancel_ev: threading.Event,
+    ) -> None:
+        try:
+            with acquire_mux_slot(self.paths, timeout_s=0.2):
+                def _on_progress(pct: float) -> None:
+                    self._update_mux_state(
+                        seq,
+                        progress=round(float(pct), 3),
+                        message=f"正在无损封装 MKV（{int(round(pct * 100))}%）...",
+                    )
+
+                res = run_mkv_mux(
+                    src_video,
+                    prepared,
+                    dest_mkv,
+                    paths=self.paths,
+                    on_exists="rename",
+                    forbidden_dir=self.paths.outputs_dir,
+                    cancel_event=cancel_ev,
+                    on_progress=_on_progress,
+                )
+            self._update_mux_state(
+                seq,
+                state="done",
+                progress=1.0,
+                output_path=str(res.output_path),
+                output_name=res.output_name,
+                track_labels=list(res.track_labels),
+                message=f"封装完成 -> {res.output_name}",
+                error="",
+            )
+            extra_skip = (
+                f"（已跳过不兼容旧字幕轨：{', '.join(res.skipped_subtitles)}）"
+                if res.skipped_subtitles
+                else ""
+            )
+            self.event_bus.publish(
+                AppEvent(
+                    kind="log",
+                    message=(
+                        f"[{src_video.name}] MKV 软字幕封装完成 -> {res.output_path}"
+                        f"（{' + '.join(res.track_labels)}，耗时 {res.duration_s:.1f}s）{extra_skip}"
+                    ),
+                    level="stage-done",
+                )
+            )
+        except JobCancelledError:
+            self._update_mux_state(
+                seq,
+                state="cancelled",
+                message="已取消 MKV 封装",
+                error="",
+            )
+            self.event_bus.publish(
+                AppEvent(kind="log", message=f"[{src_video.name}] 已取消 MKV 封装。", level="warn")
+            )
+        except AppError as exc:
+            self._update_mux_state(
+                seq,
+                state="error",
+                message=exc.user_message,
+                error=exc.user_message,
+            )
+            self.event_bus.publish(
+                AppEvent(kind="log", message=f"[{src_video.name}] MKV 封装失败：{exc.user_message}", level="stage-error")
+            )
+        except Exception as exc:
+            msg = str(exc) or type(exc).__name__
+            self._update_mux_state(
+                seq,
+                state="error",
+                message=f"MKV 封装异常：{msg}",
+                error=msg,
+            )
+            self.event_bus.publish(
+                AppEvent(kind="log", message=f"[{src_video.name}] MKV 封装异常：{msg}", level="stage-error")
+            )
+        finally:
+            shutil.rmtree(prepared.stage_dir, ignore_errors=True)
+            with self._mux_lock:
+                if self._mux_seq == seq:
+                    self._mux_active = False
+                    self._mux_cancel_event = None
+
+    def cancel_mux_job(self, *, job_id: str = "", mux_id: str = "") -> dict[str, Any]:
+        with self._mux_lock:
+            if self._mux_state.get("state") == "running":
+                active_jid = str(self._mux_state.get("job_id") or "")
+                active_mid = str(self._mux_state.get("mux_id") or "")
+                if (job_id and active_jid and job_id != active_jid) or (
+                    mux_id and active_mid and mux_id != active_mid
+                ):
+                    raise AppError("MUX_JOB_MISMATCH", "当前正在封装另一个任务，已拒绝取消请求。")
+                ev = self._mux_cancel_event
+                if ev is not None:
+                    ev.set()
+                    self._mux_state["message"] = "正在取消 MKV 封装..."
+            snap = dict(self._mux_state)
+        self.event_bus.publish(AppEvent(kind="mux", stage=str(snap.get("state") or ""), extra={"mux": snap}))
+        return snap
+
     def retranslate_job(
         self,
         job_id: str,
@@ -787,6 +1071,8 @@ class WebRuntime:
             return (False, "正在执行软件版本更新，请等待完成后再清理。")
         if self.model_updater.is_updating():
             return (False, "正在更新语音识别模型，请等待完成后再清理。")
+        if self.is_mux_running():
+            return (False, "正在封装 MKV 软字幕，请等待完成或取消后再清理。")
         peer_lock = self.instance_lock if self.instance_lock is not None else WorkspaceInstanceLock(self.paths)
         if peer_lock.active_peer_count() > 0:
             return (False, "同目录下还有其他正在运行的 jav-sub 窗口，请先关闭后再清理。")
@@ -928,9 +1214,9 @@ class WebRuntime:
         asr_ready = bool(model_update_state.get("ready"))
         llm_ready, _ = check_gguf_ready(
             self.paths,
-            str(snap.get("LLAMACPP_MODEL_REPO")),
-            (str(snap.get("LLAMACPP_MODEL_FILE")),),
-            (snap.raw("LLAMACPP_GGUF_PATH"),),
+            str(snap.get("LOCAL_TRANSLATION_MODEL_REPO")),
+            (str(snap.get("LOCAL_TRANSLATION_MODEL_FILE")),),
+            (snap.raw("LOCAL_TRANSLATION_GGUF_PATH"),),
         )
 
         rt_label = f"{spec.display_name} 推理运行库 (llama.cpp {PINNED_LLAMACPP_VERSION})"
@@ -966,7 +1252,7 @@ class WebRuntime:
         }
         if include_cuda_probe:
             gpus = probed_gpus if probed_gpus else probe_gpus(snap)
-            min_asr = int(snap.get("ASR_MIN_PHYSICAL_VRAM_MB", DEFAULT_MIN_PHYSICAL_VRAM_MB))
+            min_asr = int(snap.get("GPU_MIN_PHYSICAL_VRAM_MB", DEFAULT_MIN_PHYSICAL_VRAM_MB))
             if not gpus:
                 if pref == "cuda":
                     warn_msg = "未检测到 NVIDIA CUDA 显卡（程序不支持 CPU 回退），请检查驱动。"

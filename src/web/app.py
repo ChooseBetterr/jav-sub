@@ -14,6 +14,7 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, ConfigDict, Field
 
 from core.errors import AppError, OutputConflictError
+from core.mux import VALID_MUX_MODES
 from core.hub import build_sync_http_client, start_llama_runtime_prefetch
 from core.media import SUBTITLE_EXTENSIONS
 from core.paths import WorkspaceInstanceLock, WorkspacePaths, default_paths, read_app_version
@@ -60,6 +61,16 @@ class PreflightJobsBody(BaseModel):
 class ReexportJobBody(BaseModel):
     mode: str = "zh"
     output_dir: str = ""
+
+
+class MuxJobBody(BaseModel):
+    mode: str = ""
+    output_dir: str = ""
+
+
+class MuxCancelBody(BaseModel):
+    job_id: str = ""
+    mux_id: str = ""
 
 
 class RetranslateJobBody(BaseModel):
@@ -188,6 +199,13 @@ def create_app(
             "CORRUPT_GENERATION": 409,
             "TARGET_EXISTS": 409,
             "SRT_NOT_FOUND": 404,
+            "MUX_BUSY": 409,
+            "MUX_JOB_MISMATCH": 409,
+            "MUX_UNSUPPORTED_SOURCE": 400,
+            "SOURCE_VIDEO_MISSING": 404,
+            "INSUFFICIENT_DISK_SPACE": 400,
+            "INVALID_OUTPUT_PATH": 400,
+            "OUTPUT_CONFLICT": 409,
         }
         return JSONResponse(
             {"detail": exc.user_message, "code": exc.code},
@@ -565,6 +583,34 @@ def create_app(
         except ValueError as exc:
             raise HTTPException(400, str(exc)) from exc
 
+    @app.get("/api/mux/status")
+    async def get_mux_status() -> dict[str, Any]:
+        return rt().mux_status()
+
+    @app.post("/api/jobs/{job_id}/mux")
+    async def start_mux_job(job_id: str, body: MuxJobBody) -> dict[str, Any]:
+        if body.mode and body.mode not in VALID_MUX_MODES:
+            raise HTTPException(400, f"无效的 MKV 封装模式：{body.mode}")
+        r = rt()
+        try:
+            return await asyncio.to_thread(
+                r.start_mux_job,
+                job_id,
+                mode=body.mode,
+                output_dir=body.output_dir,
+            )
+        except KeyError as exc:
+            raise HTTPException(404, "找不到该任务") from exc
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
+
+    @app.post("/api/mux/cancel")
+    async def cancel_mux_job(body: MuxCancelBody | None = None) -> dict[str, Any]:
+        return rt().cancel_mux_job(
+            job_id=body.job_id if body is not None else "",
+            mux_id=body.mux_id if body is not None else "",
+        )
+
     @app.post("/api/jobs/{job_id}/retranslate")
     async def retranslate_job(job_id: str, body: RetranslateJobBody, response: Response) -> dict[str, Any]:
         if body.mode and body.mode not in ("zh", "bilingual"):
@@ -735,6 +781,7 @@ def create_app(
                     "update": r.updater.status(),
                     "model_update": r.model_updater.status(refresh=True),
                     "storage": r.storage_status(),
+                    "mux": r.mux_status(),
                 }
                 yield f"data: {json.dumps(init_payload, ensure_ascii=False)}\n\n"
 

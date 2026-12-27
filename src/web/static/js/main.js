@@ -334,6 +334,221 @@ function initReexportModal() {
   };
 }
 
+function initMuxModal() {
+  const modal = byId('mux-modal');
+  const btnClose = byId('btn-mux-close');
+  const btnCancel = byId('btn-mux-cancel');
+  const btnConfirm = byId('btn-mux-confirm');
+  const btnBrowse = byId('btn-mux-browse');
+  const titleEl = byId('mux-job-title');
+  const segEl = byId('mux-mode-segmented');
+  const modeInput = byId('mux-mode');
+  const modeHintEl = byId('mux-mode-hint');
+  const noTrHintEl = byId('mux-no-tr-hint');
+  const outDirInput = byId('mux-output-dir');
+  const progressBox = byId('mux-progress-box');
+  const progressLabel = byId('mux-progress-label');
+  const progressFill = byId('mux-progress-fill');
+
+  let activeJob = null;
+  let starting = false;
+  let running = false;
+  let lastState = null;
+  let lastSeq = 0;
+  let lastFinishedSeq = 0;
+
+  function isActiveJobRunning(st = lastState) {
+    return Boolean(
+      running
+      && activeJob
+      && st
+      && String(st.job_id || '') === String(activeJob.id || '')
+    );
+  }
+
+  function isOtherJobRunning(st = lastState) {
+    return Boolean(
+      running
+      && activeJob
+      && st
+      && st.job_id
+      && String(st.job_id) !== String(activeJob.id || '')
+    );
+  }
+
+  function setMode(mode) {
+    modeInput.value = mode;
+    for (const btn of segEl.querySelectorAll('.seg-btn')) {
+      const active = btn.dataset.mode === mode;
+      btn.classList.toggle('is-active', active);
+      btn.setAttribute('aria-selected', active ? 'true' : 'false');
+    }
+    if (modeHintEl) {
+      modeHintEl.hidden = mode !== 'dual';
+    }
+  }
+
+  function syncUiState(st = lastState) {
+    const thisRunning = isActiveJobRunning(st);
+    const otherRunning = isOtherJobRunning(st);
+    const isBusy = starting || thisRunning || otherRunning;
+    btnConfirm.disabled = isBusy;
+    btnConfirm.textContent = (starting || thisRunning) ? '封装中...' : '开始封装';
+    btnBrowse.disabled = isBusy;
+    outDirInput.disabled = isBusy;
+    btnCancel.textContent = thisRunning ? '取消封装' : (otherRunning ? '关闭' : '取消');
+    if (thisRunning) {
+      progressBox.hidden = false;
+      const pct = Math.max(0, Math.min(100, Math.round(((st && st.progress) || 0) * 100)));
+      progressLabel.textContent = (st && st.message) || `正在无损封装 MKV（${pct}%）...`;
+      progressFill.style.width = `${pct}%`;
+    } else if (otherRunning) {
+      progressBox.hidden = false;
+      const otherName = (st && (st.video_name || st.job_id)) || '另一任务';
+      progressLabel.textContent = `当前正在封装其他任务（${otherName}），请等待完成或从该任务取消。`;
+      progressFill.style.width = '0%';
+    } else {
+      progressBox.hidden = true;
+      progressFill.style.width = '0%';
+    }
+  }
+
+  function closeModal() {
+    if (starting) return;
+    modal.hidden = true;
+    activeJob = null;
+  }
+
+  segEl.addEventListener('click', (ev) => {
+    if (starting || running) return;
+    const btn = ev.target.closest('.seg-btn');
+    if (!btn || btn.disabled || !btn.dataset.mode) return;
+    setMode(btn.dataset.mode);
+  });
+
+  btnBrowse.addEventListener('click', async () => {
+    if (starting || running) return;
+    btnBrowse.disabled = true;
+    try {
+      const { data } = await requestJson('/api/pick-output-dir', { method: 'POST' });
+      if (data && data.path) {
+        outDirInput.value = data.path;
+      }
+    } catch (err) {
+      showToast(err.message, 'error');
+    } finally {
+      btnBrowse.disabled = starting || running;
+    }
+  });
+
+  btnClose.addEventListener('click', closeModal);
+  btnCancel.addEventListener('click', async () => {
+    if (isActiveJobRunning(lastState)) {
+      btnCancel.disabled = true;
+      try {
+        await requestJson('/api/mux/cancel', {
+          method: 'POST',
+          body: {
+            job_id: activeJob ? activeJob.id : '',
+            mux_id: lastState ? (lastState.mux_id || '') : '',
+          },
+        });
+      } catch (err) {
+        showToast(err.message, 'error');
+      } finally {
+        btnCancel.disabled = false;
+      }
+      return;
+    }
+    closeModal();
+  });
+  modal.addEventListener('click', (ev) => {
+    if (ev.target === modal) closeModal();
+  });
+  document.addEventListener('keydown', (ev) => {
+    if (ev.key === 'Escape' && !modal.hidden) closeModal();
+  });
+
+  btnConfirm.addEventListener('click', async () => {
+    if (!activeJob || starting || running) return;
+    starting = true;
+    syncUiState();
+    try {
+      const { data } = await requestJson(`/api/jobs/${encodeURIComponent(activeJob.id)}/mux`, {
+        method: 'POST',
+        body: { mode: modeInput.value, output_dir: outDirInput.value.trim() },
+      });
+      starting = false;
+      syncUiState();
+      handleMuxState(data, { fromInit: false });
+    } catch (err) {
+      starting = false;
+      syncUiState();
+      showToast(err.message, 'error');
+    }
+  });
+
+  function handleMuxState(st, { fromInit = false } = {}) {
+    if (!st || typeof st !== 'object') return;
+    const state = String(st.state || 'idle');
+    const seq = Number(st.seq || 0);
+    // Drop stale snapshots (e.g. a POST response returning `running` after SSE already delivered `done`).
+    if (seq > 0 && seq < lastSeq) return;
+    if (seq > 0 && seq === lastSeq && state === 'running' && lastFinishedSeq >= seq) return;
+    if (seq > lastSeq) lastSeq = seq;
+
+    lastState = st;
+    running = state === 'running';
+    syncUiState(st);
+    if (fromInit) {
+      if (seq > 0 && state !== 'running') {
+        lastFinishedSeq = Math.max(lastFinishedSeq, seq);
+      }
+      return;
+    }
+    if (state === 'running' || seq <= 0 || seq <= lastFinishedSeq) return;
+    lastFinishedSeq = seq;
+    if (state === 'done') {
+      showToast(`已封装 MKV -> ${st.output_name || st.output_path}`, 'ok');
+      if (!activeJob || String(activeJob.id) === String(st.job_id || '')) {
+        modal.hidden = true;
+        activeJob = null;
+      }
+    } else if (state === 'cancelled') {
+      showToast('已取消 MKV 封装', 'warn');
+    } else if (state === 'error') {
+      showToast(st.error || st.message || 'MKV 封装失败', 'error');
+    }
+  }
+
+  return {
+    open(job) {
+      activeJob = job;
+      titleEl.textContent = job.video_name || job.id;
+      const hasTr = Boolean(job.archive_has_translation);
+      const langLabel = job.target_lang || '简体中文';
+      const btnZh = segEl.querySelector('[data-mode="zh"]');
+      const btnBi = segEl.querySelector('[data-mode="bilingual"]');
+      const btnDual = segEl.querySelector('[data-mode="dual"]');
+      if (btnZh) {
+        btnZh.textContent = langLabel;
+        btnZh.disabled = !hasTr;
+      }
+      if (btnBi) btnBi.disabled = !hasTr;
+      if (btnDual) btnDual.disabled = !hasTr;
+      noTrHintEl.hidden = hasTr;
+      const defaultMode = hasTr
+        ? (job.mode === 'bilingual' ? 'bilingual' : (job.mode === 'ja_only' ? 'ja_only' : 'zh'))
+        : 'ja_only';
+      setMode(defaultMode);
+      outDirInput.value = '';
+      syncUiState(lastState);
+      modal.hidden = false;
+    },
+    handleMuxState,
+  };
+}
+
 function initFilePickerAndSubmit(settingsCtrl, conflictModal) {
   const dropZone = byId('drop-zone');
   const btnFolder = byId('btn-add-folder');
@@ -1237,11 +1452,15 @@ async function bootstrapApp() {
   const storageCtrl = createStorageController();
   const conflictModal = initConflictModal();
   const reexportModal = initReexportModal();
+  const muxModal = initMuxModal();
 
   const settingsCtrl = initSettingsController();
   jobViewHandlers = {
     onOpenSaveAs(job) {
       reexportModal.open(job);
+    },
+    onOpenMux(job) {
+      muxModal.open(job);
     },
     async onRetranslate(job, mode) {
       try {
@@ -1287,10 +1506,15 @@ async function bootstrapApp() {
         if (ev.update) renderUpdateStatus(ev.update);
         if (ev.model_update) renderModelUpdateStatus(ev.model_update);
         if (ev.storage) storageCtrl.handleStorageState(ev.storage, { fromInit: true });
+        if (ev.mux) muxModal.handleMuxState(ev.mux, { fromInit: true });
         return;
       }
       if (ev.kind === 'storage' && ev.storage) {
         storageCtrl.handleStorageState(ev.storage);
+        return;
+      }
+      if (ev.kind === 'mux' && ev.mux) {
+        muxModal.handleMuxState(ev.mux);
         return;
       }
       if (ev.kind === 'log' && ev.message) {

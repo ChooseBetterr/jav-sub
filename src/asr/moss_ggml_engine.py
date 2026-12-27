@@ -17,6 +17,7 @@ import os
 import re
 import threading
 import time
+from collections import Counter, deque
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable
@@ -50,6 +51,17 @@ GGML_PROBE_JSON_PREFIX = "JAV_SUB_GGML_DEVICES_JSON:"
 
 DEFAULT_BASE_N_CTX = 8192
 MAX_SAFE_N_CTX = 32768
+DEFAULT_ASR_MAX_AUTO_PARALLEL = 6
+DEFAULT_ASR_MAX_MANUAL_PARALLEL = 8
+DEFAULT_ASR_UNIFIED_SLOT_CTX = 6144
+MIN_ASR_UNIFIED_POOL_CTX = 14336
+
+_MOSS_DEFAULT_WEIGHTS_MIB = 1750.0
+_MOSS_F16_KV_MIB_PER_1K = 112.0  # 28 layers * 8 KV heads * 128 head_dim * 2 (K+V) * 2 B / 1024
+_MOSS_CUDA_BASE_OVERHEAD_MIB = 1250.0
+_MOSS_VULKAN_BASE_OVERHEAD_MIB = 1762.0
+_MOSS_EXTRA_SLOT_OVERHEAD_MIB = 80.0
+_MOSS_POOL_SAFETY_MARGIN_TOKENS = 256
 
 _MOSS_STRUCTURAL_TOKEN_RE = re.compile(r"^[\u0120\s0-9\[\]\.\:Ss_-]+$")
 _AUDIO_TOKENS_PER_SECOND = 12.5
@@ -62,6 +74,51 @@ _REGISTERED_DLL_DIRS: dict[str, Any] = {}
 
 class MossCancelledError(Exception):
     """Raised when `cancel_check` triggers during encoding, prefill, or decoding."""
+
+
+class _ContextOomError(RuntimeError):
+    """Raised when llama_init_from_model fails to allocate a GPU context."""
+
+
+_FATAL_GPU_ERROR_MARKERS = (
+    "illegal memory access",
+    "device-side assert",
+    "device lost",
+    "devicelost",
+    "error_device_lost",
+    "invalid device",
+    "access violation",
+)
+_FATAL_GPU_WORD_RE = re.compile(r"\babi\b", re.IGNORECASE)
+
+_CONTEXT_OOM_MARKERS = (
+    "out of memory",
+    "out_of_device_memory",
+    "outofdevicememory",
+    "failed to allocate",
+    "unable to allocate",
+    "insufficient memory",
+    "bad_alloc",
+    "oom",
+)
+
+
+def _has_fatal_gpu_marker(text: str) -> bool:
+    low = (text or "").lower()
+    if any(tok in low for tok in _FATAL_GPU_ERROR_MARKERS):
+        return True
+    return bool(_FATAL_GPU_WORD_RE.search(low))
+
+
+def _is_context_oom_error(exc: BaseException) -> bool:
+    if isinstance(exc, _ContextOomError):
+        return True
+    if not isinstance(exc, RuntimeError):
+        return False
+    msg = str(exc).lower()
+    if _has_fatal_gpu_marker(msg):
+        return False
+    return any(tok in msg for tok in _CONTEXT_OOM_MARKERS)
 
 
 class GgmlInitParams(ctypes.Structure):
@@ -157,11 +214,19 @@ _LOG_CALLBACK_TYPE = ctypes.CFUNCTYPE(
 )
 
 
+_RECENT_LLAMA_ERRORS: deque[str] = deque(maxlen=8)
+_FIRST_FATAL_LLAMA_ERROR: str = ""
+
+
 def _llama_log_callback(level: int, text: bytes, _user_data: ctypes.c_void_p) -> None:
+    global _FIRST_FATAL_LLAMA_ERROR
     if level == 4 and text:
         try:
             msg = text.decode("utf-8", "replace").rstrip()
             if msg:
+                _RECENT_LLAMA_ERRORS.append(msg)
+                if not _FIRST_FATAL_LLAMA_ERROR and _has_fatal_gpu_marker(msg):
+                    _FIRST_FATAL_LLAMA_ERROR = msg
                 logger.error("[llama.cpp] %s", msg)
         except Exception:
             pass
@@ -400,6 +465,11 @@ class _GgmlLlamaLibs:
         l.llama_get_memory.restype = c_vp
         l.llama_memory_clear.argtypes = [c_vp, c_b]
         l.llama_memory_clear.restype = None
+        l.llama_memory_seq_rm.argtypes = [c_vp, c_i32, c_i32, c_i32]
+        l.llama_memory_seq_rm.restype = c_b
+        if hasattr(l, "llama_n_ctx_seq"):
+            l.llama_n_ctx_seq.argtypes = [c_vp]
+            l.llama_n_ctx_seq.restype = c_u32
 
         l.llama_batch_ext_init.argtypes = [c_vp]
         l.llama_batch_ext_init.restype = c_vp
@@ -852,6 +922,225 @@ class MossAudioEncoderGgml:
 
 
 @dataclass(frozen=True)
+class AsrConcurrencyPlan:
+    parallel: int
+    n_ctx: int
+    kv_unified: bool
+    estimated_vram_mib: float
+    auto: bool = True
+
+
+_MOSS_POOL_PRESETS: dict[int, int] = {
+    1: DEFAULT_BASE_N_CTX,
+    2: 14336,
+    3: 18432,
+    4: 24576,
+    5: 32768,
+    6: 40960,
+    7: 47104,
+    8: 53248,
+}
+
+
+def compute_moss_pool_ctx(
+    parallel: int,
+    *,
+    slot_ctx: int = DEFAULT_ASR_UNIFIED_SLOT_CTX,
+) -> int:
+    """Return total F16 KV context size for `parallel` MOSS slots."""
+    par = max(1, int(parallel))
+    if slot_ctx == DEFAULT_ASR_UNIFIED_SLOT_CTX and par in _MOSS_POOL_PRESETS:
+        return _MOSS_POOL_PRESETS[par]
+    if par <= 1:
+        return DEFAULT_BASE_N_CTX
+    raw = max(MIN_ASR_UNIFIED_POOL_CTX, par * max(4096, int(slot_ctx)))
+    return ((raw + 255) // 256) * 256
+
+
+def estimate_moss_vram_mib(
+    parallel: int,
+    pool_ctx: int,
+    *,
+    weights_mib: float = _MOSS_DEFAULT_WEIGHTS_MIB,
+    backend: str = "cuda",
+) -> float:
+    """Estimate peak MOSS VRAM footprint (weights + F16 KV + encoder/compute buffers)."""
+    par = max(1, int(parallel))
+    kv_mib = (max(512, int(pool_ctx)) / 1024.0) * _MOSS_F16_KV_MIB_PER_1K
+    base_oh = (
+        _MOSS_VULKAN_BASE_OVERHEAD_MIB
+        if str(backend or "").strip().lower() == "vulkan"
+        else _MOSS_CUDA_BASE_OVERHEAD_MIB
+    )
+    return round(
+        float(weights_mib) + kv_mib + base_oh + max(0, par - 1) * _MOSS_EXTRA_SLOT_OVERHEAD_MIB,
+        1,
+    )
+
+
+def plan_asr_concurrency(
+    device: Any | None,
+    raw_setting: Any = "auto",
+    *,
+    model_path: Path | None = None,
+    mmproj_path: Path | None = None,
+) -> AsrConcurrencyPlan:
+    """Plan MOSS F16 KV concurrency slots from GPU VRAM and `ASR_PARALLEL` setting."""
+    weights_mib = _MOSS_DEFAULT_WEIGHTS_MIB
+    if model_path is not None and mmproj_path is not None:
+        try:
+            total_bytes = int(Path(model_path).stat().st_size) + int(Path(mmproj_path).stat().st_size)
+            if total_bytes >= 256 * 1024 * 1024:
+                weights_mib = total_bytes / (1024.0 * 1024.0)
+        except OSError:
+            pass
+
+    backend = str(getattr(device, "backend", "cuda") or "cuda").strip().lower()
+
+    if isinstance(raw_setting, int) and not isinstance(raw_setting, bool):
+        par = max(1, min(DEFAULT_ASR_MAX_MANUAL_PARALLEL, int(raw_setting)))
+        pool_ctx = compute_moss_pool_ctx(par)
+        return AsrConcurrencyPlan(
+            parallel=par,
+            n_ctx=pool_ctx,
+            kv_unified=(par > 1),
+            estimated_vram_mib=estimate_moss_vram_mib(
+                par, pool_ctx, weights_mib=weights_mib, backend=backend
+            ),
+            auto=False,
+        )
+
+    if device is None:
+        return AsrConcurrencyPlan(
+            parallel=1,
+            n_ctx=DEFAULT_BASE_N_CTX,
+            kv_unified=False,
+            estimated_vram_mib=estimate_moss_vram_mib(
+                1, DEFAULT_BASE_N_CTX, weights_mib=weights_mib, backend=backend
+            ),
+            auto=True,
+        )
+
+    total_mb = int(getattr(device, "total_mb", 0) or 0)
+    free_mb = int(getattr(device, "free_mb", 0) or 0)
+    if total_mb <= 0 or free_mb <= 0:
+        return AsrConcurrencyPlan(
+            parallel=1,
+            n_ctx=DEFAULT_BASE_N_CTX,
+            kv_unified=False,
+            estimated_vram_mib=estimate_moss_vram_mib(
+                1, DEFAULT_BASE_N_CTX, weights_mib=weights_mib, backend=backend
+            ),
+            auto=True,
+        )
+
+    if backend == "vulkan":
+        free_budget = float(free_mb) - max(768.0, total_mb * 0.08)
+    else:
+        free_budget = float(free_mb) - max(512.0, total_mb * 0.06)
+    total_budget = float(total_mb) - max(1536.0, total_mb * 0.14)
+    effective_budget = min(free_budget, total_budget)
+
+    auto_cap = (
+        DEFAULT_ASR_MAX_MANUAL_PARALLEL
+        if total_mb >= 20480
+        else DEFAULT_ASR_MAX_AUTO_PARALLEL
+    )
+    for par in range(auto_cap, 0, -1):
+        pool_ctx = compute_moss_pool_ctx(par)
+        est = estimate_moss_vram_mib(par, pool_ctx, weights_mib=weights_mib, backend=backend)
+        if est <= effective_budget:
+            return AsrConcurrencyPlan(
+                parallel=par,
+                n_ctx=pool_ctx,
+                kv_unified=(par > 1),
+                estimated_vram_mib=est,
+                auto=True,
+            )
+
+    return AsrConcurrencyPlan(
+        parallel=1,
+        n_ctx=DEFAULT_BASE_N_CTX,
+        kv_unified=False,
+        estimated_vram_mib=estimate_moss_vram_mib(
+            1, DEFAULT_BASE_N_CTX, weights_mib=weights_mib, backend=backend
+        ),
+        auto=True,
+    )
+
+
+class SparseSlotSampler:
+    """Bit-for-bit equivalent sparse repetition + recent-window penalty sampler."""
+
+    def __init__(
+        self,
+        prompt_seen: list[int] | set[int] | tuple[int, ...],
+        exempt_mask: np.ndarray,
+        *,
+        rep_pen: float = 1.10,
+        win: int = 160,
+        min_cnt: int = 5,
+        rec_pen: float = 0.60,
+    ) -> None:
+        self.exempt_mask = exempt_mask
+        self.n_vocab = int(exempt_mask.shape[0])
+        self.rep_pen = float(rep_pen)
+        self.win = max(0, int(win))
+        self.min_cnt = max(1, int(min_cnt))
+        self.rec_pen = float(rec_pen)
+        self.seen_set: set[int] = {
+            int(t) for t in prompt_seen if 0 <= int(t) < self.n_vocab
+        }
+        self.seen_list: list[int] = list(self.seen_set)
+        self.recent_q: deque[int] = deque()
+        self.recent_counts: Counter[int] = Counter()
+
+    def sample_next(self, logits: np.ndarray) -> int:
+        scores = np.array(logits, dtype=np.float32, copy=True)
+        if self.rep_pen > 1.0 and self.seen_list:
+            idx = np.fromiter(self.seen_list, dtype=np.intp, count=len(self.seen_list))
+            vals = scores[idx]
+            scores[idx] = np.where(vals < 0.0, vals * self.rep_pen, vals / self.rep_pen)
+
+        if self.win > 0 and self.rec_pen > 0.0 and len(self.recent_q) >= self.min_cnt:
+            for tid, cnt in self.recent_counts.items():
+                if cnt >= self.min_cnt and not self.exempt_mask[tid]:
+                    excess = cnt - (self.min_cnt - 1)
+                    scores[tid] -= np.float32(excess) * self.rec_pen
+
+        return int(np.argmax(scores))
+
+    def record(self, tok: int) -> None:
+        tid = int(tok)
+        if 0 <= tid < self.n_vocab and tid not in self.seen_set:
+            self.seen_set.add(tid)
+            self.seen_list.append(tid)
+        if self.win > 0 and 0 <= tid < self.n_vocab:
+            self.recent_q.append(tid)
+            self.recent_counts[tid] += 1
+            if len(self.recent_q) > self.win:
+                old = self.recent_q.popleft()
+                c = self.recent_counts[old] - 1
+                if c <= 0:
+                    del self.recent_counts[old]
+                else:
+                    self.recent_counts[old] = c
+
+
+@dataclass(frozen=True)
+class MossBatchItem:
+    item_id: int
+    prompt: str
+    max_new_tokens: int
+    audio_16k: np.ndarray | None = None
+    audio_loader: Callable[[], np.ndarray] | None = None
+    repetition_penalty: float = 1.10
+    recent_repeat_window: int = 160
+    recent_repeat_min_count: int = 5
+    recent_repeat_penalty: float = 0.60
+
+
+@dataclass(frozen=True)
 class MossDecodeOutput:
     text: str
     token_ids: list[int]
@@ -875,6 +1164,9 @@ class MossGgmlEngine:
         mmproj_path: Path,
         n_ctx: int = DEFAULT_BASE_N_CTX,
         n_batch: int = 1024,
+        n_seq_max: int = 1,
+        kv_unified: bool = False,
+        auto_fallback_parallel: bool = False,
         gpu_device_index: int = 0,
         allow_non_amd_vulkan: bool = False,
     ) -> None:
@@ -890,8 +1182,12 @@ class MossGgmlEngine:
         self.batch_ext = None
         self.encoder = None
         self._dev_arr = None
+        self.base_n_seq_max = max(1, int(n_seq_max))
+        self.base_kv_unified = bool(kv_unified) if self.base_n_seq_max > 1 else False
         self.base_n_ctx = int(n_ctx)
-        self.n_ctx = int(n_ctx)
+        self.n_seq_max = self.base_n_seq_max
+        self.kv_unified = self.base_kv_unified
+        self.n_ctx = self.base_n_ctx
         self.n_batch = int(n_batch)
 
         try:
@@ -929,12 +1225,63 @@ class MossGgmlEngine:
                 d: self.tokenize(d, parse_special=False)[0] for d in "0123456789"
             }
             self.exempt_mask = self._build_exempt_mask()
-            self._init_context(self.n_ctx)
+            self._init_context_with_fallback(
+                self.base_n_ctx,
+                n_seq_max=self.base_n_seq_max,
+                kv_unified=self.base_kv_unified,
+                auto_fallback=bool(auto_fallback_parallel),
+            )
         except BaseException:
             self.close()
             raise
 
-    def _init_context(self, n_ctx: int) -> None:
+    def _init_context_with_fallback(
+        self,
+        n_ctx: int,
+        *,
+        n_seq_max: int,
+        kv_unified: bool,
+        auto_fallback: bool,
+    ) -> None:
+        if not auto_fallback or n_seq_max <= 1:
+            self._init_context(n_ctx, n_seq_max=n_seq_max, kv_unified=kv_unified)
+            self.base_n_ctx = self.n_ctx
+            self.base_n_seq_max = self.n_seq_max
+            self.base_kv_unified = self.kv_unified
+            return
+
+        candidates: list[tuple[int, int, bool]] = [(n_seq_max, int(n_ctx), bool(kv_unified))]
+        for k in range(n_seq_max - 1, 0, -1):
+            candidates.append((k, compute_moss_pool_ctx(k), k > 1))
+
+        last_exc: Exception | None = None
+        for idx, (k, ctx_k, unified_k) in enumerate(candidates):
+            try:
+                self._init_context(ctx_k, n_seq_max=k, kv_unified=unified_k)
+                self.base_n_ctx = self.n_ctx
+                self.base_n_seq_max = self.n_seq_max
+                self.base_kv_unified = self.kv_unified
+                if idx > 0:
+                    logger.warning(
+                        "MOSS 多路并发自动降级：%d 路 -> %d 路（pool_ctx=%d），原因：%s",
+                        n_seq_max,
+                        k,
+                        ctx_k,
+                        last_exc,
+                    )
+                return
+            except RuntimeError as exc:
+                if not _is_context_oom_error(exc) or idx + 1 >= len(candidates):
+                    raise
+                last_exc = exc
+
+    def _init_context(
+        self,
+        n_ctx: int,
+        *,
+        n_seq_max: int = 1,
+        kv_unified: bool = False,
+    ) -> None:
         if self.batch_ext:
             self.l.llama_batch_ext_free(self.batch_ext)
             self.batch_ext = None
@@ -942,23 +1289,54 @@ class MossGgmlEngine:
             self.l.llama_free(self.ctx)
             self.ctx = None
 
+        seq_max = max(1, int(n_seq_max))
+        unified = bool(kv_unified) if seq_max > 1 else False
         cp = self.l.llama_context_default_params()
         cp.n_ctx = int(n_ctx)
         cp.n_batch = int(self.n_batch)
         cp.n_ubatch = int(self.n_batch)
-        cp.n_seq_max = 1
+        cp.n_seq_max = seq_max
         cp.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED
         cp.type_k = GGML_TYPE_F16
         cp.type_v = GGML_TYPE_F16
         cp.offload_kqv = True
         cp.op_offload = True
         cp.no_perf = True
+        cp.kv_unified = unified
+        global _FIRST_FATAL_LLAMA_ERROR
+        _RECENT_LLAMA_ERRORS.clear()
+        _FIRST_FATAL_LLAMA_ERROR = ""
         self.ctx = self.l.llama_init_from_model(self.model, cp)
         if not self.ctx:
-            raise RuntimeError(
-                f"GPU out of memory creating llama_context (n_ctx={n_ctx})"
+            detail = " | ".join(_RECENT_LLAMA_ERRORS)
+            if _FIRST_FATAL_LLAMA_ERROR:
+                fatal_detail = (
+                    detail
+                    if _FIRST_FATAL_LLAMA_ERROR in detail
+                    else f"{_FIRST_FATAL_LLAMA_ERROR} | {detail}" if detail else _FIRST_FATAL_LLAMA_ERROR
+                )
+                raise RuntimeError(
+                    f"llama_init_from_model failed (n_ctx={n_ctx}, n_seq_max={seq_max}): {fatal_detail}"
+                )
+            detail_lower = detail.lower()
+            if detail:
+                if _has_fatal_gpu_marker(detail_lower):
+                    raise RuntimeError(
+                        f"llama_init_from_model failed (n_ctx={n_ctx}, n_seq_max={seq_max}): {detail}"
+                    )
+                if any(tok in detail_lower for tok in _CONTEXT_OOM_MARKERS):
+                    raise _ContextOomError(
+                        f"GPU out of memory creating llama_context (n_ctx={n_ctx}, n_seq_max={seq_max}): {detail}"
+                    )
+                raise RuntimeError(
+                    f"llama_init_from_model failed (n_ctx={n_ctx}, n_seq_max={seq_max}): {detail}"
+                )
+            raise _ContextOomError(
+                f"GPU out of memory creating llama_context (n_ctx={n_ctx}, n_seq_max={seq_max})"
             )
         self.n_ctx = int(n_ctx)
+        self.n_seq_max = seq_max
+        self.kv_unified = unified
         self.batch_ext = self.l.llama_batch_ext_init(self.ctx)
         if not self.batch_ext:
             raise RuntimeError("Failed to initialize llama_batch_ext")
@@ -1069,6 +1447,7 @@ class MossGgmlEngine:
         tokens: list[int],
         pos_start: int,
         *,
+        seq_id: int = 0,
         output_last: bool = False,
         cancel_check: Callable[[], bool] | None = None,
     ) -> int:
@@ -1081,7 +1460,7 @@ class MossGgmlEngine:
             is_final_chunk = (offset + len(sub)) == len(tokens)
             l.llama_batch_ext_clear(self.batch_ext)
             for j, tid in enumerate(sub):
-                idx = l.llama_batch_ext_add_token(self.batch_ext, 0, int(tid))
+                idx = l.llama_batch_ext_add_token(self.batch_ext, int(seq_id), int(tid))
                 if idx < 0:
                     raise RuntimeError(f"llama_batch_ext_add_token failed: {idx}")
                 p = ctypes.c_int32(pos)
@@ -1091,7 +1470,7 @@ class MossGgmlEngine:
                 pos += 1
             rc = l.llama_process(self.ctx, LLAMA_PROCESS_TYPE_DECODE, self.batch_ext)
             if rc != 0:
-                raise RuntimeError(f"llama_process(tokens) failed (rc={rc})")
+                raise RuntimeError(f"llama_process(tokens, seq={seq_id}) failed (rc={rc})")
         return pos
 
     def _process_embd_chunk(
@@ -1099,6 +1478,7 @@ class MossGgmlEngine:
         embds: np.ndarray,
         pos_start: int,
         *,
+        seq_id: int = 0,
         output_last: bool = False,
         cancel_check: Callable[[], bool] | None = None,
     ) -> int:
@@ -1123,7 +1503,7 @@ class MossGgmlEngine:
                 row_ptr = sub[j].ctypes.data_as(ctypes.POINTER(ctypes.c_float))
                 idx = l.llama_batch_ext_add_embd(
                     self.batch_ext,
-                    0,
+                    int(seq_id),
                     LlamaEmbd(data=row_ptr, n_rows=1, n_embd=self.n_embd),
                 )
                 if idx < 0:
@@ -1135,8 +1515,84 @@ class MossGgmlEngine:
                 pos += 1
             rc = l.llama_process(self.ctx, LLAMA_PROCESS_TYPE_DECODE, self.batch_ext)
             if rc != 0:
-                raise RuntimeError(f"llama_process(embd) failed (rc={rc})")
+                raise RuntimeError(f"llama_process(embd, seq={seq_id}) failed (rc={rc})")
         return pos
+
+    def _tokenize_prompt_wrapper(self, prompt: str) -> tuple[list[int], list[int]]:
+        before_ids = self.tokenize(
+            "<|im_start|>system\nYou are a helpful assistant.<|im_end|>\n"
+            "<|im_start|>user\n<|audio_start|>",
+            parse_special=True,
+        )
+        # Tokenize user-configurable prompt/hotwords with parse_special=False so
+        # literal `<|...|>` text cannot inject ChatML control tokens.
+        after_ids = (
+            self.tokenize("<|audio_end|>\n", parse_special=True)
+            + self.tokenize(prompt, parse_special=False)
+            + self.tokenize("<|im_end|>\n<|im_start|>assistant\n", parse_special=True)
+        )
+        return before_ids, after_ids
+
+    def _collect_prompt_seen(
+        self,
+        before_ids: list[int],
+        after_ids: list[int],
+        n_audio_tokens: int,
+    ) -> list[int]:
+        digit_ids_in_span: list[int] = []
+        duration = int(n_audio_tokens) / _AUDIO_TOKENS_PER_SECOND
+        for sec in range(
+            _TIME_MARKER_EVERY_SECONDS,
+            int(duration) + 1,
+            _TIME_MARKER_EVERY_SECONDS,
+        ):
+            for ch in str(sec):
+                digit_ids_in_span.append(self.digit_token_ids[ch])
+        return list(set(before_ids + digit_ids_in_span + after_ids))
+
+    def _prefill_prepared_seq(
+        self,
+        seq_id: int,
+        before_ids: list[int],
+        after_ids: list[int],
+        merged_audio: np.ndarray | None,
+        fallback_segments: list[tuple[str, Any]],
+        *,
+        clear_all: bool,
+        cancel_check: Callable[[], bool] | None = None,
+    ) -> tuple[np.ndarray, int]:
+        mem = self.l.llama_get_memory(self.ctx)
+        if clear_all:
+            self.l.llama_memory_clear(mem, True)
+        else:
+            self.l.llama_memory_seq_rm(mem, int(seq_id), -1, -1)
+
+        pos = self._process_token_chunk(
+            before_ids, 0, seq_id=seq_id, output_last=False, cancel_check=cancel_check
+        )
+        if merged_audio is not None:
+            pos = self._process_embd_chunk(
+                merged_audio, pos, seq_id=seq_id, output_last=False, cancel_check=cancel_check
+            )
+        else:
+            for kind, val in fallback_segments:
+                if kind == "embd":
+                    pos = self._process_embd_chunk(
+                        val, pos, seq_id=seq_id, output_last=False, cancel_check=cancel_check
+                    )
+                else:
+                    pos = self._process_token_chunk(
+                        val, pos, seq_id=seq_id, output_last=False, cancel_check=cancel_check
+                    )
+        pos = self._process_token_chunk(
+            after_ids, pos, seq_id=seq_id, output_last=True, cancel_check=cancel_check
+        )
+
+        logits_ptr = self.l.llama_get_logits_ith(self.ctx, -1)
+        if not logits_ptr:
+            raise RuntimeError("llama_get_logits_ith(-1) returned NULL after prefill")
+        first_logits = np.ctypeslib.as_array(logits_ptr, shape=(self.n_vocab,)).copy()
+        return first_logits, pos
 
     def prefill(
         self,
@@ -1151,19 +1607,7 @@ class MossGgmlEngine:
         encode_s = time.perf_counter() - t0
 
         t1 = time.perf_counter()
-        before_ids = self.tokenize(
-            "<|im_start|>system\nYou are a helpful assistant.<|im_end|>\n"
-            "<|im_start|>user\n<|audio_start|>",
-            parse_special=True,
-        )
-        # Tokenize user-configurable prompt/hotwords with parse_special=False so
-        # literal `<|...|>` text cannot inject ChatML control tokens.
-        after_ids = (
-            self.tokenize("<|audio_end|>\n", parse_special=True)
-            + self.tokenize(prompt, parse_special=False)
-            + self.tokenize("<|im_end|>\n<|im_start|>assistant\n", parse_special=True)
-        )
-
+        before_ids, after_ids = self._tokenize_prompt_wrapper(prompt)
         merged_audio, fallback_segments = self._interleave_audio_and_markers(audio_embeds)
         audio_span_len = (
             int(merged_audio.shape[0])
@@ -1179,53 +1623,37 @@ class MossGgmlEngine:
             raise RuntimeError(
                 f"MOSS chunk context ({needed_ctx} tokens) exceeds model max context ({self.max_n_ctx})"
             )
-        if needed_ctx > self.n_ctx:
+        slot_ctx_cap = (
+            self.n_ctx
+            if (self.kv_unified or self.n_seq_max <= 1)
+            else (self.n_ctx // max(1, self.n_seq_max))
+        )
+        if needed_ctx > slot_ctx_cap:
             new_ctx = min(self.max_n_ctx, ((needed_ctx + 2047) // 2048) * 2048)
-            self._init_context(new_ctx)
-        elif self.n_ctx > 16384 and needed_ctx <= self.base_n_ctx:
-            # Reclaim excess KV VRAM after an unusually long chunk.
-            self._init_context(self.base_n_ctx)
-
-        mem = self.l.llama_get_memory(self.ctx)
-        self.l.llama_memory_clear(mem, True)
-
-        pos = self._process_token_chunk(
-            before_ids, 0, output_last=False, cancel_check=cancel_check
-        )
-        if merged_audio is not None:
-            pos = self._process_embd_chunk(
-                merged_audio, pos, output_last=False, cancel_check=cancel_check
-            )
-        else:
-            for kind, val in fallback_segments:
-                if kind == "embd":
-                    pos = self._process_embd_chunk(
-                        val, pos, output_last=False, cancel_check=cancel_check
-                    )
-                else:
-                    pos = self._process_token_chunk(
-                        val, pos, output_last=False, cancel_check=cancel_check
-                    )
-        pos = self._process_token_chunk(
-            after_ids, pos, output_last=True, cancel_check=cancel_check
-        )
-
-        logits_ptr = self.l.llama_get_logits_ith(self.ctx, -1)
-        if not logits_ptr:
-            raise RuntimeError("llama_get_logits_ith(-1) returned NULL after prefill")
-        first_logits = np.ctypeslib.as_array(logits_ptr, shape=(self.n_vocab,)).copy()
-        prefill_s = time.perf_counter() - t1
-
-        digit_ids_in_span = []
-        duration = int(audio_embeds.shape[0]) / _AUDIO_TOKENS_PER_SECOND
-        for sec in range(
-            _TIME_MARKER_EVERY_SECONDS,
-            int(duration) + 1,
-            _TIME_MARKER_EVERY_SECONDS,
+            self._init_context(new_ctx, n_seq_max=1, kv_unified=False)
+        elif (
+            self.n_seq_max == 1
+            and self.n_ctx > max(16384, self.base_n_ctx)
+            and needed_ctx <= self.base_n_ctx
         ):
-            for ch in str(sec):
-                digit_ids_in_span.append(self.digit_token_ids[ch])
-        prompt_seen = list(set(before_ids + digit_ids_in_span + after_ids))
+            # Reclaim excess KV VRAM after an unusually long single-slot chunk.
+            self._init_context(
+                self.base_n_ctx,
+                n_seq_max=self.base_n_seq_max,
+                kv_unified=self.base_kv_unified,
+            )
+
+        first_logits, pos = self._prefill_prepared_seq(
+            0,
+            before_ids,
+            after_ids,
+            merged_audio,
+            fallback_segments,
+            clear_all=True,
+            cancel_check=cancel_check,
+        )
+        prefill_s = time.perf_counter() - t1
+        prompt_seen = self._collect_prompt_seen(before_ids, after_ids, int(audio_embeds.shape[0]))
         return first_logits, pos, prompt_seen, encode_s, prefill_s
 
     def transcribe(
@@ -1249,44 +1677,29 @@ class MossGgmlEngine:
         t_dec = time.perf_counter()
         prompt_tokens = pos
         generated: list[int] = []
-        seen_mask = np.zeros(self.n_vocab, dtype=bool)
-        if prompt_seen:
-            seen_mask[prompt_seen] = True
-        rep_pen = float(repetition_penalty)
-        win = int(recent_repeat_window)
-        min_cnt = int(recent_repeat_min_count)
-        rec_pen = float(recent_repeat_penalty)
+        sampler = SparseSlotSampler(
+            prompt_seen,
+            self.exempt_mask,
+            rep_pen=float(repetition_penalty),
+            win=int(recent_repeat_window),
+            min_cnt=int(recent_repeat_min_count),
+            rec_pen=float(recent_repeat_penalty),
+        )
 
         hit_eog = False
         loop_detected = False
-        for _step in range(int(max_new_tokens)):
+        max_new = max(1, int(max_new_tokens))
+        for _step in range(max_new):
             if cancel_check is not None and cancel_check():
                 raise MossCancelledError("MOSS token decode cancelled")
 
-            scores = logits
-            if rep_pen > 1.0:
-                seen_scores = scores[seen_mask]
-                scores[seen_mask] = np.where(
-                    seen_scores < 0.0, seen_scores * rep_pen, seen_scores / rep_pen
-                )
-
-            if win > 0 and rec_pen > 0.0 and len(generated) >= min_cnt:
-                tail = generated[-win:]
-                counts = np.bincount(tail, minlength=self.n_vocab)
-                if counts.shape[0] > self.n_vocab:
-                    counts = counts[: self.n_vocab]
-                excess = counts - (min_cnt - 1)
-                penalized = (excess > 0) & (~self.exempt_mask)
-                if np.any(penalized):
-                    scores[penalized] -= excess[penalized].astype(np.float32) * rec_pen
-
-            next_tok = int(np.argmax(scores))
+            next_tok = sampler.sample_next(logits)
             if self.l.llama_vocab_is_eog(self.vocab, next_tok):
                 hit_eog = True
                 break
 
             generated.append(next_tok)
-            seen_mask[next_tok] = True
+            sampler.record(next_tok)
 
             if len(generated) >= 96 and (len(generated) % 32 == 0):
                 recent_ids = generated[-384:]
@@ -1296,7 +1709,7 @@ class MossGgmlEngine:
                     loop_detected = True
                     break
 
-            if len(generated) >= int(max_new_tokens):
+            if len(generated) >= max_new:
                 break
 
             self.l.llama_batch_ext_clear(self.batch_ext)
@@ -1313,13 +1726,13 @@ class MossGgmlEngine:
             logits_ptr = self.l.llama_get_logits_ith(self.ctx, -1)
             if not logits_ptr:
                 raise RuntimeError(f"llama_get_logits_ith(-1) returned NULL at pos={pos}")
-            logits = np.ctypeslib.as_array(logits_ptr, shape=(self.n_vocab,)).copy()
+            logits = np.ctypeslib.as_array(logits_ptr, shape=(self.n_vocab,))
 
         decode_s = time.perf_counter() - t_dec
         text = self.detokenize(generated, skip_special=True).strip()
         if not loop_detected and (detect_token_cycle(generated[-384:]) or detect_moss_repetition_loop(text)):
             loop_detected = True
-        truncated = (not hit_eog) and (not loop_detected) and (len(generated) >= int(max_new_tokens))
+        truncated = (not hit_eog) and (not loop_detected) and (len(generated) >= max_new)
         return MossDecodeOutput(
             text=text,
             token_ids=generated,
@@ -1331,6 +1744,363 @@ class MossGgmlEngine:
             decode_s=decode_s,
             loop_detected=loop_detected,
         )
+
+    def transcribe_batch(
+        self,
+        items: list[MossBatchItem],
+        *,
+        on_item_done: Callable[[int, MossDecodeOutput], None] | None = None,
+        cancel_check: Callable[[], bool] | None = None,
+    ) -> dict[int, MossDecodeOutput]:
+        """Decode multiple chunks concurrently in a unified F16 KV pool with dynamic slot refill."""
+        if not items:
+            return {}
+
+        results: dict[int, MossDecodeOutput] = {}
+        if self.base_n_seq_max <= 1 or len(items) == 1:
+            for item in items:
+                audio = item.audio_16k if item.audio_16k is not None else item.audio_loader()  # type: ignore[misc]
+                out = self.transcribe(
+                    audio,
+                    item.prompt,
+                    max_new_tokens=item.max_new_tokens,
+                    repetition_penalty=item.repetition_penalty,
+                    recent_repeat_window=item.recent_repeat_window,
+                    recent_repeat_min_count=item.recent_repeat_min_count,
+                    recent_repeat_penalty=item.recent_repeat_penalty,
+                    cancel_check=cancel_check,
+                )
+                results[item.item_id] = out
+                if on_item_done is not None:
+                    on_item_done(item.item_id, out)
+            return results
+
+        if (self.n_seq_max, self.n_ctx, self.kv_unified) != (
+            self.base_n_seq_max,
+            self.base_n_ctx,
+            self.base_kv_unified,
+        ):
+            self._init_context(
+                self.base_n_ctx,
+                n_seq_max=self.base_n_seq_max,
+                kv_unified=self.base_kv_unified,
+            )
+
+        pool_usable = (
+            self.n_ctx - _MOSS_POOL_SAFETY_MARGIN_TOKENS
+            if self.n_ctx >= 4096
+            else self.n_ctx
+        )
+        per_seq_limit = (
+            pool_usable
+            if self.kv_unified
+            else max(512, self.n_ctx // max(1, self.n_seq_max))
+        )
+        prompt_cache: dict[str, tuple[list[int], list[int]]] = {}
+
+        def _get_prompt_ids(prompt_str: str) -> tuple[list[int], list[int]]:
+            cached = prompt_cache.get(prompt_str)
+            if cached is None:
+                cached = self._tokenize_prompt_wrapper(prompt_str)
+                prompt_cache[prompt_str] = cached
+            return cached
+
+        @dataclass
+        class _PreparedItem:
+            item: MossBatchItem
+            before_ids: list[int]
+            after_ids: list[int]
+            merged_audio: np.ndarray | None
+            fallback_segments: list[tuple[str, Any]]
+            prompt_seen: list[int]
+            needed_ctx: int
+            max_new: int
+            encode_s: float
+
+        @dataclass
+        class _ActiveSlot:
+            seq_id: int
+            item: MossBatchItem
+            pos: int
+            prompt_tokens: int
+            reserved_ctx: int
+            max_new: int
+            encode_s: float
+            prefill_s: float
+            decode_start_t: float
+            sampler: SparseSlotSampler
+            generated: list[int]
+            next_tok: int
+
+        pending: deque[MossBatchItem] = deque(items)
+        oversized: list[MossBatchItem] = []
+        free_seq_ids: deque[int] = deque(range(self.n_seq_max))
+        active: list[_ActiveSlot] = []
+        prepared_head: _PreparedItem | None = None
+
+        mem = self.l.llama_get_memory(self.ctx)
+        self.l.llama_memory_clear(mem, True)
+
+        def _emit_done(item_id: int, out: MossDecodeOutput) -> None:
+            results[item_id] = out
+            if on_item_done is not None:
+                on_item_done(item_id, out)
+
+        def _prepare_next() -> _PreparedItem | None:
+            nonlocal prepared_head
+            if prepared_head is not None:
+                return prepared_head
+            while pending:
+                if cancel_check is not None and cancel_check():
+                    raise MossCancelledError("MOSS batch cancelled")
+                item = pending.popleft()
+                if item.audio_16k is not None:
+                    audio = item.audio_16k
+                elif item.audio_loader is not None:
+                    audio = item.audio_loader()
+                else:
+                    raise ValueError(f"MossBatchItem({item.item_id}) missing audio_16k and audio_loader")
+                t0 = time.perf_counter()
+                audio_embeds = self.encoder.encode_audio(audio, cancel_check=cancel_check)
+                encode_s = time.perf_counter() - t0
+                before_ids, after_ids = _get_prompt_ids(item.prompt)
+                merged_audio, fallback_segments = self._interleave_audio_and_markers(audio_embeds)
+                audio_span_len = (
+                    int(merged_audio.shape[0])
+                    if merged_audio is not None
+                    else sum(
+                        int(val.shape[0]) if kind == "embd" else len(val)
+                        for kind, val in fallback_segments
+                    )
+                )
+                max_new = max(1, int(item.max_new_tokens))
+                prompt_tokens = len(before_ids) + audio_span_len + len(after_ids)
+                needed_ctx = prompt_tokens + max_new + 64
+                if needed_ctx > self.max_n_ctx:
+                    raise RuntimeError(
+                        f"MOSS chunk context ({needed_ctx} tokens) exceeds model max context ({self.max_n_ctx})"
+                    )
+                if needed_ctx > per_seq_limit:
+                    # Single unusually long chunk exceeds slot/pool budget; run serially after drain.
+                    oversized.append(item)
+                    continue
+                prompt_seen = self._collect_prompt_seen(
+                    before_ids, after_ids, int(audio_embeds.shape[0])
+                )
+                prepared_head = _PreparedItem(
+                    item=item,
+                    before_ids=before_ids,
+                    after_ids=after_ids,
+                    merged_audio=merged_audio,
+                    fallback_segments=fallback_segments,
+                    prompt_seen=prompt_seen,
+                    needed_ctx=needed_ctx,
+                    max_new=max_new,
+                    encode_s=encode_s,
+                )
+                return prepared_head
+            return None
+
+        def _fill_free_slots() -> None:
+            nonlocal prepared_head
+            while free_seq_ids:
+                prep = _prepare_next()
+                if prep is None:
+                    return
+                used_reserved = sum(s.reserved_ctx for s in active)
+                if self.kv_unified and active and (used_reserved + prep.needed_ctx > pool_usable):
+                    # Wait for an active slot to finish and free KV pool cells.
+                    return
+
+                prepared_head = None
+                seq_id = free_seq_ids.popleft()
+                t_pre = time.perf_counter()
+                first_logits, pos = self._prefill_prepared_seq(
+                    seq_id,
+                    prep.before_ids,
+                    prep.after_ids,
+                    prep.merged_audio,
+                    prep.fallback_segments,
+                    clear_all=False,
+                    cancel_check=cancel_check,
+                )
+                prefill_s = time.perf_counter() - t_pre
+
+                sampler = SparseSlotSampler(
+                    prep.prompt_seen,
+                    self.exempt_mask,
+                    rep_pen=float(prep.item.repetition_penalty),
+                    win=int(prep.item.recent_repeat_window),
+                    min_cnt=int(prep.item.recent_repeat_min_count),
+                    rec_pen=float(prep.item.recent_repeat_penalty),
+                )
+                tok0 = sampler.sample_next(first_logits)
+                if self.l.llama_vocab_is_eog(self.vocab, tok0):
+                    self.l.llama_memory_seq_rm(self.l.llama_get_memory(self.ctx), int(seq_id), -1, -1)
+                    free_seq_ids.append(seq_id)
+                    _emit_done(
+                        prep.item.item_id,
+                        MossDecodeOutput(
+                            text="",
+                            token_ids=[],
+                            prompt_tokens=pos,
+                            generated_tokens=0,
+                            truncated_at_cap=False,
+                            encode_s=prep.encode_s,
+                            prefill_s=prefill_s,
+                            decode_s=0.0,
+                            loop_detected=False,
+                        ),
+                    )
+                    continue
+
+                sampler.record(tok0)
+                if prep.max_new <= 1:
+                    self.l.llama_memory_seq_rm(self.l.llama_get_memory(self.ctx), int(seq_id), -1, -1)
+                    free_seq_ids.append(seq_id)
+                    txt = self.detokenize([tok0], skip_special=True).strip()
+                    _emit_done(
+                        prep.item.item_id,
+                        MossDecodeOutput(
+                            text=txt,
+                            token_ids=[tok0],
+                            prompt_tokens=pos,
+                            generated_tokens=1,
+                            truncated_at_cap=True,
+                            encode_s=prep.encode_s,
+                            prefill_s=prefill_s,
+                            decode_s=0.0,
+                            loop_detected=False,
+                        ),
+                    )
+                    continue
+
+                active.append(
+                    _ActiveSlot(
+                        seq_id=seq_id,
+                        item=prep.item,
+                        pos=pos,
+                        prompt_tokens=pos,
+                        reserved_ctx=prep.needed_ctx,
+                        max_new=prep.max_new,
+                        encode_s=prep.encode_s,
+                        prefill_s=prefill_s,
+                        decode_start_t=time.perf_counter(),
+                        sampler=sampler,
+                        generated=[tok0],
+                        next_tok=tok0,
+                    )
+                )
+
+        l = self.l
+        try:
+            _fill_free_slots()
+            while active:
+                if cancel_check is not None and cancel_check():
+                    raise MossCancelledError("MOSS batch decode cancelled")
+
+                l.llama_batch_ext_clear(self.batch_ext)
+                batch_indices: list[int] = []
+                for slot in active:
+                    idx = l.llama_batch_ext_add_token(
+                        self.batch_ext, int(slot.seq_id), int(slot.next_tok)
+                    )
+                    if idx < 0:
+                        raise RuntimeError(f"llama_batch_ext_add_token(batch step) failed: {idx}")
+                    p = ctypes.c_int32(slot.pos)
+                    l.llama_batch_ext_set_pos(self.batch_ext, idx, ctypes.byref(p))
+                    l.llama_batch_ext_set_output_logits(self.batch_ext, idx, True)
+                    slot.pos += 1
+                    batch_indices.append(idx)
+
+                rc = l.llama_process(self.ctx, LLAMA_PROCESS_TYPE_DECODE, self.batch_ext)
+                if rc != 0:
+                    raise RuntimeError(
+                        f"llama_process(batch decode, active={len(active)}) failed (rc={rc})"
+                    )
+
+                still_active: list[_ActiveSlot] = []
+                finished_now: list[tuple[_ActiveSlot, bool, bool]] = []
+                for slot, b_idx in zip(active, batch_indices):
+                    logits_ptr = l.llama_get_logits_ith(self.ctx, int(b_idx))
+                    if not logits_ptr:
+                        raise RuntimeError(f"llama_get_logits_ith({b_idx}) returned NULL")
+                    logits = np.ctypeslib.as_array(logits_ptr, shape=(self.n_vocab,))
+                    tok = slot.sampler.sample_next(logits)
+                    hit_eog = bool(l.llama_vocab_is_eog(self.vocab, tok))
+                    loop_hit = False
+                    if not hit_eog:
+                        slot.generated.append(tok)
+                        slot.sampler.record(tok)
+                        slot.next_tok = tok
+                        n_gen = len(slot.generated)
+                        if n_gen >= 96 and (n_gen % 32 == 0):
+                            recent_ids = slot.generated[-384:]
+                            if detect_token_cycle(recent_ids) or detect_moss_repetition_loop(
+                                self.detokenize(recent_ids, skip_special=True)
+                            ):
+                                loop_hit = True
+
+                    at_cap = (not hit_eog) and (len(slot.generated) >= slot.max_new)
+                    if hit_eog or loop_hit or at_cap:
+                        finished_now.append((slot, hit_eog, loop_hit))
+                    else:
+                        still_active.append(slot)
+
+                active = still_active
+                if finished_now:
+                    mem_cur = l.llama_get_memory(self.ctx)
+                    for slot, hit_eog, loop_hit in finished_now:
+                        l.llama_memory_seq_rm(mem_cur, int(slot.seq_id), -1, -1)
+                        free_seq_ids.append(slot.seq_id)
+                        decode_s = time.perf_counter() - slot.decode_start_t
+                        txt = self.detokenize(slot.generated, skip_special=True).strip()
+                        if not loop_hit and (
+                            detect_token_cycle(slot.generated[-384:])
+                            or detect_moss_repetition_loop(txt)
+                        ):
+                            loop_hit = True
+                        truncated = (
+                            (not hit_eog)
+                            and (not loop_hit)
+                            and (len(slot.generated) >= slot.max_new)
+                        )
+                        _emit_done(
+                            slot.item.item_id,
+                            MossDecodeOutput(
+                                text=txt,
+                                token_ids=list(slot.generated),
+                                prompt_tokens=slot.prompt_tokens,
+                                generated_tokens=len(slot.generated),
+                                truncated_at_cap=truncated,
+                                encode_s=slot.encode_s,
+                                prefill_s=slot.prefill_s,
+                                decode_s=decode_s,
+                                loop_detected=loop_hit,
+                            ),
+                        )
+                    if pending or prepared_head is not None:
+                        _fill_free_slots()
+        finally:
+            if self.ctx:
+                self.l.llama_memory_clear(self.l.llama_get_memory(self.ctx), True)
+
+        # Decode any unusually long chunks serially after the shared pool has drained.
+        for item in oversized:
+            audio = item.audio_16k if item.audio_16k is not None else item.audio_loader()  # type: ignore[misc]
+            out = self.transcribe(
+                audio,
+                item.prompt,
+                max_new_tokens=item.max_new_tokens,
+                repetition_penalty=item.repetition_penalty,
+                recent_repeat_window=item.recent_repeat_window,
+                recent_repeat_min_count=item.recent_repeat_min_count,
+                recent_repeat_penalty=item.recent_repeat_penalty,
+                cancel_check=cancel_check,
+            )
+            _emit_done(item.item_id, out)
+
+        return results
 
     def close(self) -> None:
         if getattr(self, "batch_ext", None):

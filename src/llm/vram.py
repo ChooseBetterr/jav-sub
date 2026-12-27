@@ -181,9 +181,9 @@ def plan_llama_vram(
     device: GpuDeviceInfo | None = None,
 ) -> LlamaVramPlan:
     geom = inspect_gguf_geometry(gguf_path)
-    cfg_ctx = snapshot.get("LLAMACPP_CTX_SIZE", "auto")
-    cfg_par = snapshot.get("LLAMACPP_PARALLEL", "auto")
-    batch_size = int(snapshot.get("LLAMACPP_TRANSLATION_BATCH_SIZE", 12))
+    cfg_ctx = snapshot.get("LOCAL_TRANSLATION_CTX_SIZE", "auto")
+    cfg_par = snapshot.get("LOCAL_TRANSLATION_PARALLEL", "auto")
+    batch_size = int(snapshot.get("LOCAL_TRANSLATION_BATCH_SIZE", 12))
 
     if device is not None:
         gpu = device

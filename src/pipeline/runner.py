@@ -282,7 +282,7 @@ class PipelineRunner:
             elif snapshot.translation_backend == "openai":
                 model_note = f"，模型={snapshot.raw('LLM_MODEL_NAME').strip() or '未设置'}"
             else:
-                model_note = f"，模型={snapshot.get('LLAMACPP_MODEL_FILE')}"
+                model_note = f"，模型={snapshot.get('LOCAL_TRANSLATION_MODEL_FILE')}"
 
             if job_kind == "retranslate":
                 if skip_translation:
@@ -354,7 +354,7 @@ class PipelineRunner:
                 extract_kw: dict[str, Any] = {
                     "paths": self.paths,
                     "dynaudnorm": bool(snapshot.get("AUDIO_DYNAUDNORM", True)),
-                    "loudnorm": bool(snapshot.get("AUDIO_USE_LOUDNORM", False)),
+                    "loudnorm": bool(snapshot.get("AUDIO_LOUDNORM", False)),
                     "cancel_event": cancel_event,
                 }
                 if selected_ordinal is not None:
@@ -364,8 +364,8 @@ class PipelineRunner:
                 publish_meta["video_duration_s"] = round(wav_dur, 2)
 
                 _report_stage(StageId.CHUNKING.value, 0, 1)
-                max_chunk_s = float(snapshot.get("ASR_MOSS_CHUNK_MAX_S", 180.0))
-                min_chunk_s = float(snapshot.get("ASR_MOSS_CHUNK_MIN_S", 30.0))
+                max_chunk_s = float(snapshot.get("ASR_CHUNK_MAX_S", 180.0))
+                min_chunk_s = float(snapshot.get("ASR_CHUNK_MIN_S", 30.0))
                 min_pause_s = float(snapshot.get("ASR_CHUNK_MIN_PAUSE_S", 0.6))
                 if wav_dur <= max_chunk_s:
                     spans = [(0.0, wav_dur)]
@@ -410,7 +410,7 @@ class PipelineRunner:
                     raw_segments,
                     max_source_chars=int(snapshot.get("SUBTITLE_MAX_SOURCE_CHARS", 32)),
                     max_display_s=float(snapshot.get("SUBTITLE_MAX_DISPLAY_DURATION_S", 7.0)),
-                    min_duration_s=float(snapshot.get("MIN_SUBTITLE_DURATION", 0.6)),
+                    min_duration_s=float(snapshot.get("SUBTITLE_MIN_DURATION_S", 0.6)),
                     linger_s=float(snapshot.get("SUBTITLE_LINGER_S", 0.35)),
                     filter_vocalisations=filter_vocalisations,
                 )

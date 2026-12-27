@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import shutil
 import signal
 import sys
 import threading
@@ -26,6 +27,15 @@ from core.hub import (
     select_runtime_spec,
 )
 from core.media import SUBTITLE_EXTENSIONS, VIDEO_EXTENSIONS, find_media_tool
+from core.mux import (
+    VALID_MUX_MODES,
+    acquire_mux_slot,
+    check_mux_disk_space,
+    compute_mux_output_mkv_path,
+    prepare_mux_tracks_from_generation,
+    run_mkv_mux,
+    validate_mux_inputs,
+)
 from core.model_updater import ensure_asr_model_pair, inspect_local_asr_pair, is_custom_asr_model
 from core.paths import WorkspaceInstanceLock, WorkspacePaths, default_paths, read_app_version
 from core.settings import (
@@ -285,11 +295,11 @@ def _build_snapshot_overrides(
 
     asr_prompt = str(getattr(args, "asr_prompt", "") or "").strip()
     if asr_prompt:
-        overrides["ASR_MOSS_PROMPT"] = asr_prompt
+        overrides["ASR_PROMPT"] = asr_prompt
 
     hotwords = str(getattr(args, "hotwords", "") or "").strip()
     if hotwords:
-        overrides["ASR_MOSS_HOTWORDS"] = hotwords
+        overrides["ASR_HOTWORDS"] = hotwords
 
     model = str(getattr(args, "model", "") or "").strip()
     if model:
@@ -298,10 +308,10 @@ def _build_snapshot_overrides(
         else:
             local = _resolve_local_file_hint(model, ws)
             if local is not None:
-                overrides["LLAMACPP_GGUF_PATH"] = str(local)
+                overrides["LOCAL_TRANSLATION_GGUF_PATH"] = str(local)
             else:
-                overrides["LLAMACPP_MODEL_FILE"] = model
-                overrides["LLAMACPP_GGUF_PATH"] = ""
+                overrides["LOCAL_TRANSLATION_MODEL_FILE"] = model
+                overrides["LOCAL_TRANSLATION_GGUF_PATH"] = ""
 
     style = getattr(args, "style", None)
     if style is not None:
@@ -499,6 +509,31 @@ def _build_parser() -> _JsonFriendlyArgumentParser:
     )
     p_jrex.add_argument("--json", action="store_true", dest="json_output", help="输出 JSON 格式")
 
+    p_jmux = jobs_sub.add_parser("mux", help="无损封装 MKV 软字幕（音视频零重编码，无需 GPU）")
+    p_jmux.add_argument("job_id", help="源视频任务 ID")
+    p_jmux.add_argument(
+        "--mode",
+        choices=VALID_MUX_MODES,
+        default="",
+        help="内嵌字幕轨模式：zh / bilingual / ja_only（原文） / dual（译文+原文双轨），默认沿用源任务模式",
+    )
+    p_jmux.add_argument("--output", default="", help="精确目标 .mkv 路径（不可与 --output-dir 同用，绝不覆盖源视频）")
+    p_jmux.add_argument("--output-dir", default="", help="输出目录（默认保存到源视频所在目录）")
+    p_jmux.add_argument(
+        "--on-exists",
+        choices=("rename", "overwrite", "skip"),
+        default="rename",
+        help="目标 .mkv 已存在时的策略（默认 rename 自动编号另存）",
+    )
+    p_jmux.add_argument(
+        "--strip-punctuation",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="单次开启或关闭去除字幕标点（空格替代）",
+    )
+    p_jmux.add_argument("--dry-run", action="store_true", help="仅校验归档、源视频、空间与目标路径，不执行封装")
+    p_jmux.add_argument("--json", action="store_true", dest="json_output", help="输出 JSON 格式")
+
     p_jrt = jobs_sub.add_parser("retranslate", help="基于历史归档跳过识别，按当前或单次覆盖参数重新翻译")
     p_jrt.add_argument("job_id", help="源任务 ID")
     p_jrt.add_argument("--mode", choices=("zh", "bilingual"), default="", help="输出模式（zh 或 bilingual）")
@@ -572,13 +607,13 @@ def build_doctor_report(paths: WorkspacePaths, settings: SettingsManager) -> dic
     asr_ready = inspect_local_asr_pair(paths, snap, allow_compute_hash=False) is not None
     llm_ready, _ = check_gguf_ready(
         paths,
-        str(snap.get("LLAMACPP_MODEL_REPO")),
-        (str(snap.get("LLAMACPP_MODEL_FILE")),),
-        (snap.raw("LLAMACPP_GGUF_PATH"),),
+        str(snap.get("LOCAL_TRANSLATION_MODEL_REPO")),
+        (str(snap.get("LOCAL_TRANSLATION_MODEL_FILE")),),
+        (snap.raw("LOCAL_TRANSLATION_GGUF_PATH"),),
     )
 
     pref = resolve_gpu_backend_preference(snap)
-    min_asr = int(snap.get("ASR_MIN_PHYSICAL_VRAM_MB", DEFAULT_MIN_PHYSICAL_VRAM_MB))
+    min_asr = int(snap.get("GPU_MIN_PHYSICAL_VRAM_MB", DEFAULT_MIN_PHYSICAL_VRAM_MB))
     min_vram = max(min_asr, 8000 if snap.translation_backend == "llamacpp" else min_asr)
     gpu_warning = ""
     if not gpus:
@@ -644,9 +679,9 @@ def _build_models_status(ws: WorkspacePaths, snap: ConfigSnapshot) -> dict[str, 
     asr_pair = inspect_local_asr_pair(ws, snap, allow_compute_hash=False)
     llm_ready, llm_paths = check_gguf_ready(
         ws,
-        str(snap.get("LLAMACPP_MODEL_REPO")),
-        (str(snap.get("LLAMACPP_MODEL_FILE")),),
-        (snap.raw("LLAMACPP_GGUF_PATH"),),
+        str(snap.get("LOCAL_TRANSLATION_MODEL_REPO")),
+        (str(snap.get("LOCAL_TRANSLATION_MODEL_FILE")),),
+        (snap.raw("LOCAL_TRANSLATION_GGUF_PATH"),),
     )
     return {
         "ok": True,
@@ -683,8 +718,8 @@ def _build_models_status(ws: WorkspacePaths, snap: ConfigSnapshot) -> dict[str, 
         },
         "local_llm": {
             "ready": llm_ready,
-            "repo": str(snap.get("LLAMACPP_MODEL_REPO")),
-            "model_file": str(snap.get("LLAMACPP_MODEL_FILE")),
+            "repo": str(snap.get("LOCAL_TRANSLATION_MODEL_REPO")),
+            "model_file": str(snap.get("LOCAL_TRANSLATION_MODEL_FILE")),
             "paths": [str(p) for p in llm_paths],
         },
     }
@@ -921,6 +956,167 @@ def _handle_jobs(ws: WorkspacePaths, settings: SettingsManager, args: argparse.N
                 for cue in sub_payload["cues"]:
                     tr = f" | {cue['translation']}" if cue["translation"] else ""
                     print(f"  [{cue['start']:.2f}s -> {cue['end']:.2f}s] {cue['ja']}{tr}")
+            return 0
+
+        if action == "mux":
+            if args.output and args.output_dir:
+                return _emit_error(
+                    "--output 与 --output-dir 不能同时使用。",
+                    code="INVALID_ARGS",
+                    json_output=args.json_output,
+                )
+            dir_rc = _validate_output_dir_safe(
+                args.output_dir,
+                forbidden_dir=ws.outputs_dir,
+                json_output=args.json_output,
+                stream=False,
+            )
+            if dir_rc != 0:
+                return dir_rc
+            if job.get("status") != "done":
+                return _emit_error(
+                    f"任务尚未完成（当前状态：{job.get('status')}），无法封装 MKV。",
+                    code="JOB_NOT_DONE",
+                    json_output=args.json_output,
+                )
+            gen_dir_str = str(job.get("generation_dir") or "").strip()
+            if not gen_dir_str:
+                return _emit_error(
+                    "该任务缺少内部字幕归档目录，无法封装 MKV。",
+                    code="CORRUPT_GENERATION",
+                    json_output=args.json_output,
+                )
+
+            mode = args.mode or str(job.get("mode") or "zh")
+            orig_kind = str(job.get("job_kind") or "video")
+            orig_lang = str(job.get("target_lang") or "简体中文")
+            snap = settings.current()
+            strip_punct = (
+                bool(args.strip_punctuation)
+                if args.strip_punctuation is not None
+                else snap.strip_punctuation
+            )
+
+            _mux_validation_codes = frozenset(
+                {
+                    "INVALID_MODE",
+                    "INVALID_OUTPUT_PATH",
+                    "OUTPUT_CONFLICT",
+                    "CORRUPT_GENERATION",
+                    "NO_TRANSLATION_IN_ARCHIVE",
+                    "MUX_UNSUPPORTED_SOURCE",
+                    "SOURCE_VIDEO_MISSING",
+                    "INSUFFICIENT_DISK_SPACE",
+                    "TARGET_EXISTS",
+                    "MUX_BUSY",
+                }
+            )
+            prepared = None
+            try:
+                vp = Path(str(job["video_path"])).expanduser().resolve()
+                target_mkv = (
+                    Path(args.output).expanduser().resolve()
+                    if args.output
+                    else compute_mux_output_mkv_path(vp, args.output_dir)
+                )
+                src_video, dest_mkv, src_size = validate_mux_inputs(
+                    vp,
+                    target_mkv,
+                    forbidden_dir=ws.outputs_dir,
+                    job_kind=orig_kind,
+                )
+                if args.on_exists == "skip" and dest_mkv.exists():
+                    raise AppError("TARGET_EXISTS", f"目标 MKV 已存在，已跳过写入：{dest_mkv.name}")
+                check_mux_disk_space(dest_mkv.parent, src_size)
+
+                with WorkspaceInstanceLock(ws).gate_lock(timeout_s=1.0):
+                    prepared = prepare_mux_tracks_from_generation(
+                        ws,
+                        Path(gen_dir_str),
+                        mode=mode,
+                        target_lang=orig_lang,
+                        strip_punctuation=strip_punct,
+                    )
+
+                if args.dry_run:
+                    plan_payload = {
+                        "ok": True,
+                        "dry_run": True,
+                        "job_id": str(job["job_id"]),
+                        "source_video": str(src_video),
+                        "mode": mode,
+                        "output_path": str(dest_mkv),
+                        "on_exists": args.on_exists,
+                        "strip_punctuation": strip_punct,
+                        "tracks": [
+                            {"language": t.language, "title": t.title, "default": t.default}
+                            for t in prepared.tracks
+                        ],
+                    }
+                    if args.json_output:
+                        _emit_json(plan_payload)
+                    else:
+                        t_desc = " + ".join(t.title for t in prepared.tracks)
+                        print(f"[预演] {src_video.name} -> {dest_mkv}（轨道：{t_desc}）")
+                    return 0
+
+                cancel_ev = threading.Event()
+                prev_handler = signal.getsignal(signal.SIGINT)
+
+                def _on_sigint(_sig: int, _frame: Any) -> None:
+                    cancel_ev.set()
+
+                signal.signal(signal.SIGINT, _on_sigint)
+                try:
+                    with acquire_mux_slot(ws, timeout_s=0.2):
+                        res = run_mkv_mux(
+                            src_video,
+                            prepared,
+                            dest_mkv,
+                            paths=ws,
+                            on_exists=args.on_exists,
+                            forbidden_dir=ws.outputs_dir,
+                            cancel_event=cancel_ev,
+                        )
+                finally:
+                    signal.signal(signal.SIGINT, prev_handler)
+            except JobCancelledError:
+                return _emit_error("已取消 MKV 封装。", code="CANCELLED", json_output=args.json_output, exit_code=130)
+            except AppError as exc:
+                rc = 2 if exc.code in _mux_validation_codes else 4
+                return _emit_error(exc.user_message, code=exc.code, json_output=args.json_output, exit_code=rc)
+            except OSError as exc:
+                return _emit_error(
+                    f"文件系统读写失败：{exc}",
+                    code="EXPORT_FAILED",
+                    json_output=args.json_output,
+                    exit_code=4,
+                )
+            except RuntimeError as exc:
+                return _emit_error(str(exc), code="WORKSPACE_BUSY", json_output=args.json_output)
+            finally:
+                if prepared is not None:
+                    shutil.rmtree(prepared.stage_dir, ignore_errors=True)
+
+            out_payload = {
+                "ok": True,
+                "job_id": str(job["job_id"]),
+                "mode": res.mode,
+                "output_path": str(res.output_path),
+                "output_name": res.output_name,
+                "track_count": res.track_count,
+                "track_labels": list(res.track_labels),
+                "size_bytes": res.size_bytes,
+                "duration_s": res.duration_s,
+                "skipped_subtitles": list(res.skipped_subtitles),
+                "strip_punctuation": strip_punct,
+            }
+            if args.json_output:
+                _emit_json(out_payload)
+            else:
+                print(
+                    f"已无损封装 MKV（{' + '.join(res.track_labels)}，耗时 {res.duration_s:.1f}s）-> {res.output_path}"
+                )
             return 0
 
         # action == "reexport"
@@ -1381,9 +1577,9 @@ def _handle_models(ws: WorkspacePaths, settings: SettingsManager, args: argparse
             llm_paths = resolve_gguf_files(
                 ws,
                 eff_snap,
-                str(eff_snap.get("LLAMACPP_MODEL_REPO")),
-                (str(eff_snap.get("LLAMACPP_MODEL_FILE")),),
-                (eff_snap.raw("LLAMACPP_GGUF_PATH"),),
+                str(eff_snap.get("LOCAL_TRANSLATION_MODEL_REPO")),
+                (str(eff_snap.get("LOCAL_TRANSLATION_MODEL_FILE")),),
+                (eff_snap.raw("LOCAL_TRANSLATION_GGUF_PATH"),),
                 file_labels=("本地翻译模型",),
                 cancel_event=cancel_ev,
                 on_status=_emit_status,

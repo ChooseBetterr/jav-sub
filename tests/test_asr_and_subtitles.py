@@ -1028,3 +1028,915 @@ def test_strip_subtitle_punctuation_and_bilingual_archive_preservation() -> None
     assert recs_on[0]["translation"] == "——学长，吃拉面吗？---"
     assert recs_on[0]["exported"] is True
     assert recs_on[1]["exported"] is False
+
+
+def test_sparse_slot_sampler_matches_dense_reference_bit_for_bit() -> None:
+    from asr.moss_ggml_engine import SparseSlotSampler
+
+    rng = np.random.default_rng(42)
+    n_vocab = 2048
+    exempt = np.zeros(n_vocab, dtype=bool)
+    exempt[[0, 1, 2, 10, 11, 12]] = True
+    prompt_seen = [3, 5, 10, 42, 100, 999]
+    rep_pen = 1.10
+    win = 12
+    min_cnt = 3
+    rec_pen = 0.60
+
+    sampler = SparseSlotSampler(
+        prompt_seen,
+        exempt,
+        rep_pen=rep_pen,
+        win=win,
+        min_cnt=min_cnt,
+        rec_pen=rec_pen,
+    )
+
+    seen_mask = np.zeros(n_vocab, dtype=bool)
+    seen_mask[prompt_seen] = True
+    generated: list[int] = []
+
+    for step in range(80):
+        # Mix positive and negative logits, with clustered high-probability tokens to trigger repeat penalties & eviction.
+        raw = rng.normal(loc=0.0, scale=2.0, size=n_vocab).astype(np.float32)
+        for hot in (10, 11, 20, 21, 22, 42):
+            raw[hot] += np.float32(3.5 + (step % 3) * 0.25)
+
+        ref = raw.copy()
+        seen_vals = ref[seen_mask]
+        ref[seen_mask] = np.where(seen_vals < 0.0, seen_vals * rep_pen, seen_vals / rep_pen)
+        if len(generated) >= min_cnt:
+            tail = generated[-win:]
+            counts = np.bincount(tail, minlength=n_vocab)
+            excess = counts - (min_cnt - 1)
+            penalized = (excess > 0) & (~exempt)
+            if np.any(penalized):
+                ref[penalized] -= excess[penalized].astype(np.float32) * rec_pen
+        ref_tok = int(np.argmax(ref))
+
+        sparse_tok = sampler.sample_next(raw)
+        assert sparse_tok == ref_tok, f"Mismatch at step {step}: {sparse_tok} != {ref_tok}"
+        sampler.record(sparse_tok)
+        generated.append(sparse_tok)
+        seen_mask[sparse_tok] = True
+
+
+def test_plan_asr_concurrency_and_settings_bounds(tmp_path: Path) -> None:
+    from asr.moss_ggml_engine import compute_moss_pool_ctx, plan_asr_concurrency
+    from core.gpu import GpuDeviceInfo
+
+    ws = WorkspacePaths(tmp_path / "asr_par_ws")
+    ws.ensure_runtime_dirs()
+    snap = SettingsManager(ws).current()
+    assert snap.get("ASR_PARALLEL") == "auto"
+    assert snap.with_overrides(ASR_PARALLEL=4).get("ASR_PARALLEL") == 4
+    assert snap.with_overrides(ASR_PARALLEL=99).get("ASR_PARALLEL") == 8
+    assert snap.with_overrides(ASR_PARALLEL=0).get("ASR_PARALLEL") == 1
+
+    # Unknown/missing device stays conservative K=1.
+    p_none = plan_asr_concurrency(None, "auto")
+    assert (p_none.parallel, p_none.n_ctx, p_none.kv_unified, p_none.auto) == (1, 8192, False, True)
+
+    # 8 GB CUDA (RTX 4060 Ti class) selects 4 slots / 24576 unified pool; drops cleanly when free VRAM is lower.
+    gpu_8g_cuda = GpuDeviceInfo(0, "RTX 4060 Ti", total_mb=8188, free_mb=7250, used_mb=938, backend="cuda", vendor="nvidia")
+    p_8g = plan_asr_concurrency(gpu_8g_cuda, "auto")
+    assert (p_8g.parallel, p_8g.n_ctx, p_8g.kv_unified, p_8g.auto) == (4, 24576, True, True)
+
+    gpu_8g_busy = GpuDeviceInfo(0, "RTX 4060 Ti", total_mb=8188, free_mb=5800, used_mb=2388, backend="cuda", vendor="nvidia")
+    p_8g_busy = plan_asr_concurrency(gpu_8g_busy, "auto")
+    assert p_8g_busy.parallel == 3 and p_8g_busy.n_ctx == 18432 and p_8g_busy.kv_unified is True
+
+    # 8 GB Vulkan uses extra WDDM margin -> 3 slots; 16 GB Vulkan -> 6 slots; 24 GB+ -> 8 slots.
+    gpu_8g_vk = GpuDeviceInfo(0, "RX 6600", total_mb=8192, free_mb=7200, used_mb=992, backend="vulkan", vendor="amd")
+    assert plan_asr_concurrency(gpu_8g_vk, "auto").parallel == 3
+
+    gpu_16g_vk = GpuDeviceInfo(0, "Arc A770", total_mb=16384, free_mb=15000, used_mb=1384, backend="vulkan", vendor="intel")
+    p_16g = plan_asr_concurrency(gpu_16g_vk, "auto")
+    assert (p_16g.parallel, p_16g.n_ctx, p_16g.kv_unified) == (6, 40960, True)
+
+    gpu_24g = GpuDeviceInfo(0, "RTX 4090", total_mb=24576, free_mb=23000, used_mb=1576, backend="cuda", vendor="nvidia")
+    p_24g = plan_asr_concurrency(gpu_24g, "auto")
+    assert (p_24g.parallel, p_24g.n_ctx, p_24g.kv_unified) == (8, 53248, True)
+
+    # Manual overrides honor exact slot count (1 disables unified KV; 6 enables unified KV).
+    p_man1 = plan_asr_concurrency(gpu_24g, 1)
+    assert (p_man1.parallel, p_man1.n_ctx, p_man1.kv_unified, p_man1.auto) == (1, 8192, False, False)
+    p_man6 = plan_asr_concurrency(gpu_8g_cuda, 6)
+    assert (p_man6.parallel, p_man6.n_ctx, p_man6.kv_unified, p_man6.auto) == (6, compute_moss_pool_ctx(6), True, False)
+
+
+def test_moss_engine_batch_refill_admission_oversized_and_oom_fallback() -> None:
+    from asr.moss_ggml_engine import MossBatchItem, MossDecodeOutput, MossGgmlEngine
+
+    # Build a lightweight MossGgmlEngine instance without loading real DLLs.
+    engine = MossGgmlEngine.__new__(MossGgmlEngine)
+    engine.n_vocab = 32
+    engine.n_embd = 4
+    engine.n_batch = 64
+    engine.max_n_ctx = 4096
+    engine.base_n_seq_max = 2
+    engine.base_kv_unified = True
+    engine.base_n_ctx = 2048
+    engine.n_seq_max = 2
+    engine.kv_unified = True
+    engine.n_ctx = 2048
+    engine.ctx = ctypes.c_void_p(1)
+    engine.batch_ext = ctypes.c_void_p(2)
+    engine.model = ctypes.c_void_p(3)
+    engine.vocab = ctypes.c_void_p(4)
+    engine.digit_token_ids = {str(d): d + 1 for d in range(10)}
+    engine.exempt_mask = np.zeros(engine.n_vocab, dtype=bool)
+    engine.exempt_mask[0] = True  # EOG token = 0
+
+    # 1. Verify OOM auto-fallback steps down K=4 -> 3 -> 2 while manual fails loudly.
+    attempted_seqs: list[int] = []
+
+    def _fake_init_ctx(n_ctx: int, *, n_seq_max: int = 1, kv_unified: bool = False) -> None:
+        attempted_seqs.append(n_seq_max)
+        if n_seq_max >= 3:
+            raise RuntimeError(f"GPU out of memory (n_seq_max={n_seq_max})")
+        engine.n_ctx = n_ctx
+        engine.n_seq_max = n_seq_max
+        engine.kv_unified = kv_unified
+
+    engine._init_context = _fake_init_ctx  # type: ignore[method-assign]
+    with pytest.raises(RuntimeError, match="out of memory"):
+        engine._init_context_with_fallback(24576, n_seq_max=4, kv_unified=True, auto_fallback=False)
+    attempted_seqs.clear()
+    engine._init_context_with_fallback(24576, n_seq_max=4, kv_unified=True, auto_fallback=True)
+    assert attempted_seqs == [4, 3, 2]
+    assert (engine.base_n_seq_max, engine.base_n_ctx, engine.base_kv_unified) == (2, 14336, True)
+
+    # 2. Verify dynamic continuous batching, seq_rm isolation, admission control, EOG-on-tok0, and oversized deferral.
+    engine.base_n_seq_max = 2
+    engine.base_n_ctx = 2048
+    engine.base_kv_unified = True
+    engine.n_seq_max = 2
+    engine.n_ctx = 2048
+    engine.kv_unified = True
+
+    # Scripted sequences per audio signature value (first sample encodes item_id).
+    scripted_tokens: dict[int, list[int]] = {
+        0: [11, 12, 13, 14, 0],  # 4 tokens + EOG (slow)
+        1: [21, 0],              # 1 token + EOG (fast -> frees slot 1 early)
+        2: [22, 23, 0],          # refills slot 1 while slot 0 is still active
+        3: [0],                  # immediate EOG on token 0
+        4: [24, 0],              # large item -> waits via dynamic admission or runs oversized serially
+    }
+
+    class _FakeEncoder:
+        digit_embd = None
+
+        def encode_audio(self, audio: np.ndarray, cancel_check: object = None) -> np.ndarray:
+            tag = int(round(float(audio[0])))
+            # Audio length 20 frames -> 20 embd rows (keeps prompt tiny).
+            arr = np.full((20, 4), float(tag), dtype=np.float32)
+            return arr
+
+    seq_rm_calls: list[int] = []
+    clear_calls: int = 0
+    max_concurrent_active = 0
+    # Track per-seq scripted stream
+    slot_tag: dict[int, int] = {}
+    slot_step: dict[int, int] = {}
+    batch_entries: list[tuple[int, int]] = []
+    batch_outputs: list[bool] = []
+    logits_buffers: list[np.ndarray] = []
+
+    class _FakeLlama:
+        def llama_get_memory(self, _ctx: object) -> object:
+            return ctypes.c_void_p(99)
+
+        def llama_memory_clear(self, _mem: object, _data: bool) -> None:
+            nonlocal clear_calls
+            clear_calls += 1
+            slot_tag.clear()
+            slot_step.clear()
+
+        def llama_memory_seq_rm(self, _mem: object, seq_id: int, _p0: int, _p1: int) -> bool:
+            seq_rm_calls.append(int(seq_id))
+            slot_tag.pop(int(seq_id), None)
+            slot_step.pop(int(seq_id), None)
+            return True
+
+        def llama_batch_ext_clear(self, _b: object) -> None:
+            batch_entries.clear()
+            batch_outputs.clear()
+
+        def llama_batch_ext_add_token(self, _b: object, seq_id: int, tok: int) -> int:
+            idx = len(batch_entries)
+            batch_entries.append((int(seq_id), int(tok)))
+            batch_outputs.append(False)
+            return idx
+
+        def llama_batch_ext_add_embd(self, _b: object, seq_id: int, embd: object) -> int:
+            idx = len(batch_entries)
+            # Recover item tag from embedding row[0]
+            tag = int(round(float(embd.data[0])))
+            slot_tag[int(seq_id)] = tag
+            slot_step[int(seq_id)] = 0
+            batch_entries.append((int(seq_id), -1))
+            batch_outputs.append(False)
+            return idx
+
+        def llama_batch_ext_set_pos(self, _b: object, _idx: int, _p: object) -> bool:
+            return True
+
+        def llama_batch_ext_set_output_logits(self, _b: object, idx: int, out: bool) -> bool:
+            batch_outputs[int(idx)] = bool(out)
+            return True
+
+        def llama_process(self, _ctx: object, _ptype: int, _b: object) -> int:
+            nonlocal max_concurrent_active
+            distinct_seqs = {s for s, _ in batch_entries}
+            if len(distinct_seqs) > max_concurrent_active:
+                max_concurrent_active = len(distinct_seqs)
+            logits_buffers.clear()
+            for (seq_id, _tok), want_out in zip(batch_entries, batch_outputs):
+                buf = np.full(engine.n_vocab, -10.0, dtype=np.float32)
+                if want_out and seq_id in slot_tag:
+                    tag = slot_tag[seq_id]
+                    step = slot_step.get(seq_id, 0)
+                    seq_list = scripted_tokens[tag]
+                    next_t = seq_list[min(step, len(seq_list) - 1)]
+                    slot_step[seq_id] = step + 1
+                    buf[next_t] = 10.0
+                logits_buffers.append(buf)
+            return 0
+
+        def llama_get_logits_ith(self, _ctx: object, ith: int) -> object:
+            buf = logits_buffers[ith]
+            return buf.ctypes.data_as(ctypes.POINTER(ctypes.c_float))
+
+        def llama_vocab_is_eog(self, _vocab: object, tok: int) -> bool:
+            return int(tok) == 0
+
+    engine.encoder = _FakeEncoder()  # type: ignore[assignment]
+    engine.l = _FakeLlama()  # type: ignore[assignment]
+    engine.tokenize = lambda text, parse_special=True: [1, 2] if text else []  # type: ignore[method-assign]
+    engine.detokenize = lambda toks, skip_special=True: ",".join(str(t) for t in toks)  # type: ignore[method-assign]
+
+    serial_fallback_ids: list[int] = []
+
+    def _fake_serial_transcribe(audio: np.ndarray, prompt: str, **_kw: object) -> MossDecodeOutput:
+        tag = int(round(float(audio[0])))
+        serial_fallback_ids.append(tag)
+        return MossDecodeOutput(
+            text=f"serial:{tag}",
+            token_ids=[24],
+            prompt_tokens=24,
+            generated_tokens=1,
+            truncated_at_cap=False,
+            encode_s=0.01,
+            prefill_s=0.01,
+            decode_s=0.01,
+            loop_detected=False,
+        )
+
+    engine.transcribe = _fake_serial_transcribe  # type: ignore[method-assign]
+
+    done_order: list[int] = []
+    items = [
+        MossBatchItem(item_id=0, prompt="p", max_new_tokens=900, audio_16k=np.full(100, 0.0, dtype=np.float32)),
+        MossBatchItem(item_id=1, prompt="p", max_new_tokens=900, audio_16k=np.full(100, 1.0, dtype=np.float32)),
+        MossBatchItem(item_id=2, prompt="p", max_new_tokens=900, audio_16k=np.full(100, 2.0, dtype=np.float32)),
+        MossBatchItem(item_id=3, prompt="p", max_new_tokens=900, audio_16k=np.full(100, 3.0, dtype=np.float32)),
+        # Oversized item (max_new_tokens=2200 > pool 2048, <= max_n_ctx 4096) -> deferred to serial transcribe!
+        MossBatchItem(item_id=4, prompt="p", max_new_tokens=2200, audio_16k=np.full(100, 4.0, dtype=np.float32)),
+    ]
+
+    out_map = engine.transcribe_batch(items, on_item_done=lambda iid, _o: done_order.append(iid))
+    assert max_concurrent_active == 2
+    assert clear_calls == 2  # Once at batch entry, once in finally (never mid-batch!).
+    assert len(seq_rm_calls) >= 4
+    # Item 1 (1 token) finishes before Item 0 (4 tokens); Item 4 runs serially at end.
+    assert done_order.index(1) < done_order.index(0)
+    assert done_order[-1] == 4
+    assert serial_fallback_ids == [4]
+    assert out_map[0].token_ids == [11, 12, 13, 14]
+    assert out_map[1].token_ids == [21]
+    assert out_map[2].token_ids == [22, 23]
+    assert out_map[3].token_ids == []
+    assert out_map[4].text == "serial:4"
+
+    # 3. Verify dynamic KV admission holds back item B when active A + B > pool_usable (2048).
+    max_concurrent_active = 0
+    tight_items = [
+        MossBatchItem(item_id=0, prompt="p", max_new_tokens=1400, audio_16k=np.full(100, 0.0, dtype=np.float32)),
+        MossBatchItem(item_id=1, prompt="p", max_new_tokens=1400, audio_16k=np.full(100, 1.0, dtype=np.float32)),
+    ]
+    tight_out = engine.transcribe_batch(tight_items)
+    assert max_concurrent_active == 1  # Admission prevented 1488 + 1488 > 2048 overflow!
+    assert tight_out[0].token_ids == [11, 12, 13, 14]
+    assert tight_out[1].token_ids == [21]
+
+
+def test_worker_streaming_batch_bisect_fallback_cancel_and_stdio_protocol(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    import io
+    import json
+    import threading
+    from types import SimpleNamespace
+
+    from asr import moss_ggml_engine as engine_mod
+    from asr import worker as worker_mod
+    from asr.chunking import AudioChunkSpec
+    from core.errors import FatalCudaError, JobCancelledError
+    from core.gpu import GpuCoordinator, GpuDeviceInfo
+
+    # 1. transcribe_audio_with_bisect with `initial_out` skips redundant root transcribe call.
+    sr = 16000
+    audio_60 = np.full(sr * 60, 0.1, dtype=np.float32)
+    bisect_calls: list[float] = []
+
+    class _InitialOutEngine:
+        def transcribe(self, arr: np.ndarray, prompt: str, **_kw: object) -> SimpleNamespace:
+            bisect_calls.append(round(len(arr) / float(sr), 1))
+            return SimpleNamespace(
+                text="[1.00][S01]恢复台词。[3.00]",
+                truncated_at_cap=False,
+                loop_detected=False,
+                generated_tokens=15,
+            )
+
+    initial_loop = SimpleNamespace(
+        text="".join(f"[{i * 0.2:.2f}][音楽][{i * 0.2 + 0.1:.2f}]" for i in range(10)),
+        truncated_at_cap=True,
+        loop_detected=True,
+        generated_tokens=200,
+    )
+    bis_res = transcribe_audio_with_bisect(
+        _InitialOutEngine(),
+        audio_60,
+        duration_s=60.0,
+        prompt="p",
+        max_new_tokens=1320,
+        initial_out=initial_loop,
+    )
+    assert bis_res["bisected"] is True
+    assert len(bisect_calls) == 2  # Directly bisected left + right; root was NOT re-decoded!
+    assert len(bis_res["segments"]) == 2
+
+    # 2. AsrWorkerManager streaming batch: out-of-order chunks cache immediately, preserve timeline order,
+    #    recover unfinished chunks serially after non-fatal batch interruption, and abort immediately on fatal CUDA.
+    ws = WorkspacePaths(tmp_path / "batch_mgr_ws")
+    ws.ensure_runtime_dirs()
+    wav0, wav1, wav2 = tmp_path / "b0.wav", tmp_path / "b1.wav", tmp_path / "b2.wav"
+    for p in (wav0, wav1, wav2):
+        p.write_bytes(b"RIFF")
+    pair = SimpleNamespace(model_path=wav0, mmproj_path=wav1, model_sha256="msha", mmproj_sha256="psha")
+    gpu_8g = GpuDeviceInfo(0, "RTX 4060 Ti", total_mb=8188, free_mb=7250, used_mb=938, backend="cuda", vendor="nvidia")
+    snap = SettingsManager(ws).current()
+
+    chunks = [
+        AudioChunkSpec(index=0, start_s=0.0, end_s=10.0, duration_s=10.0, wav_path=wav0, pcm_sha256="bsha0"),
+        AudioChunkSpec(index=1, start_s=10.0, end_s=20.0, duration_s=10.0, wav_path=wav1, pcm_sha256="bsha1"),
+        AudioChunkSpec(index=2, start_s=20.0, end_s=30.0, duration_s=10.0, wav_path=wav2, pcm_sha256="bsha2"),
+    ]
+
+    mgr = worker_mod.AsrWorkerManager(ws, gpu=GpuCoordinator())
+    monkeypatch.setattr(worker_mod, "require_cuda_gpu", lambda **_kw: gpu_8g)
+    monkeypatch.setattr(worker_mod, "ensure_llama_runtime", lambda *_a, **_kw: tmp_path)
+    monkeypatch.setattr(worker_mod, "inspect_local_asr_pair", lambda *_a, **_kw: pair)
+    monkeypatch.setattr(worker_mod, "ensure_asr_model_pair", lambda *_a, **_kw: pair)
+    monkeypatch.setattr(mgr, "_schedule_idle_shutdown", lambda *_a, **_kw: None)
+
+    def _fake_load(*_a: object, **_kw: object) -> object:
+        mgr._loaded_parallel = 4
+        return object()
+
+    monkeypatch.setattr(mgr, "_ensure_worker_loaded", _fake_load)
+
+    # 2a. Out-of-order streaming + partial non-fatal interruption -> chunk 2 already cached, 0 & 1 recover serially.
+    serial_recovered: list[str] = []
+    stages: list[tuple[str, int, int]] = []
+
+    def _fake_batch_partial(_proc: object, payload: dict[str, object], *, on_chunk_done: object, **_kw: object) -> dict[str, object]:
+        assert payload["op"] == "transcribe_batch"
+        # Chunk 2 finishes cleanly before transient batch timeout/error.
+        on_chunk_done(
+            {
+                "event": "chunk_done",
+                "ok": True,
+                "item_id": 2,
+                "segments": [{"start": 1.0, "end": 3.0, "text": "第三段", "speaker": "S01"}],
+                "truncated_at_cap": False,
+                "loop_detected": False,
+                "degraded_ranges": [],
+                "used_enhanced_retry": False,
+            }
+        )
+        return {"event": "batch_error", "ok": False, "fatal_cuda": False, "error": "transient batch hiccup"}
+
+    def _fake_serial_recover(_proc: object, payload: dict[str, object], **_kw: object) -> dict[str, object]:
+        wp = str(payload["wav_path"])
+        serial_recovered.append(Path(wp).name)
+        txt = "第一段" if wp.endswith("b0.wav") else "第二段"
+        return {"ok": True, "segments": [{"start": 1.0, "end": 3.0, "text": txt, "speaker": "S01"}]}
+
+    monkeypatch.setattr(mgr, "_send_batch_command", _fake_batch_partial)
+    monkeypatch.setattr(mgr, "_send_command", _fake_serial_recover)
+    segs = mgr.transcribe_chunks(chunks, snap, on_stage=lambda s, d, t: stages.append((s, d, t)))
+    assert [s["text"] for s in segs] == ["第一段", "第二段", "第三段"]
+    assert serial_recovered == ["b0.wav", "b1.wav"]  # Chunk 2 was NOT re-run!
+    assert ("asr_transcribing", 1, 3) in stages and ("asr_transcribing", 3, 3) in stages
+
+    # 2b. Fatal CUDA batch_error immediately raises FatalCudaError without serial fallback.
+    chunks_fatal = [
+        AudioChunkSpec(index=0, start_s=0.0, end_s=10.0, duration_s=10.0, wav_path=wav0, pcm_sha256="fsha0"),
+        AudioChunkSpec(index=1, start_s=10.0, end_s=20.0, duration_s=10.0, wav_path=wav1, pcm_sha256="fsha1"),
+    ]
+    monkeypatch.setattr(
+        mgr,
+        "_send_batch_command",
+        lambda *_a, **_kw: {"event": "batch_error", "ok": False, "fatal_cuda": True, "error": "CUDA error: OOM"},
+    )
+    with pytest.raises(FatalCudaError):
+        mgr.transcribe_chunks(chunks_fatal, snap)
+
+    # 2c. Real `_send_batch_command` cancellation check stops reader and raises JobCancelledError.
+    mgr_cancel = worker_mod.AsrWorkerManager(ws, gpu=GpuCoordinator())
+    cancel_ev = threading.Event()
+    cancel_ev.set()
+
+    class _BlockedProc:
+        stdin = io.StringIO()
+        stdout = io.StringIO("")
+        def poll(self) -> None:
+            return None
+
+    with pytest.raises(JobCancelledError):
+        mgr_cancel._send_batch_command(
+            _BlockedProc(),  # type: ignore[arg-type]
+            {"op": "transcribe_batch", "items": []},
+            activity_timeout_s=10.0,
+            cancel_event=cancel_ev,
+            on_chunk_done=lambda _m: None,
+        )
+
+    # 3. Child `run_worker_stdio_loop` real JSONL protocol test: load -> transcribe_batch (1 clean + 1 looping bisect) -> shutdown.
+    fake_wav = tmp_path / "stdio_chunk.wav"
+    with wave.open(str(fake_wav), "wb") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(16000)
+        wf.writeframes(np.zeros(16000 * 40, dtype=np.int16).tobytes())
+
+    class _FakeChildEngine:
+        def __init__(self, **kw: object) -> None:
+            self.base_n_seq_max = int(kw.get("n_seq_max", 1))
+            self.base_n_ctx = int(kw.get("n_ctx", 8192))
+            self.base_kv_unified = bool(kw.get("kv_unified", False))
+
+        def transcribe_batch(self, items: list[object], *, on_item_done: object = None, **_kw: object) -> dict[int, object]:
+            out0 = SimpleNamespace(text="[1.00][S01]正常。[2.00]", truncated_at_cap=False, loop_detected=False, generated_tokens=10)
+            out1 = SimpleNamespace(
+                text="".join(f"[{i * 0.2:.2f}][音楽][{i * 0.2 + 0.1:.2f}]" for i in range(10)),
+                truncated_at_cap=True,
+                loop_detected=True,
+                generated_tokens=100,
+            )
+            assert on_item_done is not None
+            on_item_done(0, out0)
+            on_item_done(1, out1)
+            return {0: out0, 1: out1}
+
+        def transcribe(self, arr: np.ndarray, prompt: str, **_kw: object) -> SimpleNamespace:
+            return SimpleNamespace(text="[1.00][S01]二分恢复。[2.50]", truncated_at_cap=False, loop_detected=False, generated_tokens=12)
+
+        def close(self) -> None:
+            return None
+
+    stdin_lines = "\n".join(
+        [
+            json.dumps(
+                {
+                    "op": "load",
+                    "runtime_dir": str(tmp_path),
+                    "model_path": str(fake_wav),
+                    "mmproj_path": str(fake_wav),
+                    "n_seq_max": 4,
+                    "n_ctx": 24576,
+                    "kv_unified": True,
+                    "auto_fallback_parallel": True,
+                }
+            ),
+            json.dumps(
+                {
+                    "op": "transcribe_batch",
+                    "prompt": "test",
+                    "items": [
+                        {"item_id": 0, "wav_path": str(fake_wav), "duration_s": 40.0, "max_new_tokens": 880},
+                        {"item_id": 1, "wav_path": str(fake_wav), "duration_s": 40.0, "max_new_tokens": 880},
+                    ],
+                }
+            ),
+            json.dumps({"op": "shutdown"}),
+        ]
+    ) + "\n"
+    out_buf = io.StringIO()
+    monkeypatch.setattr(engine_mod, "MossGgmlEngine", _FakeChildEngine)
+    monkeypatch.setattr(worker_mod.sys, "stdin", io.StringIO(stdin_lines))
+    monkeypatch.setattr(worker_mod.sys, "stdout", out_buf)
+    rc = worker_mod.run_worker_stdio_loop()
+    assert rc == 0
+    events = [json.loads(ln) for ln in out_buf.getvalue().splitlines() if ln.strip()]
+    assert events[0] == {"ok": True, "n_seq_max": 4, "n_ctx": 24576, "kv_unified": True}
+    assert events[1]["event"] == "chunk_done" and events[1]["item_id"] == 0 and events[1]["bisected"] is False
+    assert events[2]["event"] == "chunk_done" and events[2]["item_id"] == 1 and events[2]["bisected"] is True
+    assert len(events[2]["segments"]) == 2
+    assert events[3] == {"event": "batch_done", "ok": True}
+    assert events[4] == {"ok": True}
+
+
+def test_asr_concurrency_review_regressions_warm_reuse_oom_cache_cancel_and_keys(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    import io
+    import json
+    import time
+    from types import SimpleNamespace
+
+    from asr import worker as worker_mod
+    from asr.chunking import AudioChunkSpec
+    from asr.moss_ggml_engine import MossGgmlEngine
+    from core.gpu import GpuCoordinator, GpuDeviceInfo
+
+    # 1. Non-OOM fatal GPU error is never downgraded by `_init_context_with_fallback`.
+    eng = MossGgmlEngine.__new__(MossGgmlEngine)
+    eng.n_ctx = 8192
+    eng.n_seq_max = 1
+    eng.kv_unified = False
+    fatal_attempts: list[int] = []
+
+    def _fatal_init_ctx(_n_ctx: int, *, n_seq_max: int = 1, kv_unified: bool = False) -> None:
+        fatal_attempts.append(n_seq_max)
+        raise RuntimeError("CUDA error: illegal memory access")
+
+    eng._init_context = _fatal_init_ctx  # type: ignore[method-assign]
+    with pytest.raises(RuntimeError, match="illegal memory access"):
+        eng._init_context_with_fallback(24576, n_seq_max=4, kv_unified=True, auto_fallback=True)
+    assert fatal_attempts == [4]  # Did NOT step down to 3!
+
+    # 2. Cache signature isolates explicit `ASR_PARALLEL=1` while keeping `auto` and `4` identical.
+    ws = WorkspacePaths(tmp_path / "rev_ws")
+    ws.ensure_runtime_dirs()
+    snap = SettingsManager(ws).current()
+    sig_auto = compute_asr_signature(snap.with_overrides(ASR_PARALLEL="auto"))
+    sig_par4 = compute_asr_signature(snap.with_overrides(ASR_PARALLEL=4))
+    sig_ser1 = compute_asr_signature(snap.with_overrides(ASR_PARALLEL=1))
+    assert sig_auto == sig_par4
+    assert sig_ser1 != sig_auto
+
+    # 3. Continuous jobs reuse warm 4-slot auto worker (4 -> 4 -> 4 despite worker VRAM footprint),
+    #    cold-start 1-chunk uses K=1 then upgrades to K=4 on multi-chunk job, and OOM 4->2 fallback
+    #    does NOT fool manual ASR_PARALLEL=4.
+    wav0, wav1 = tmp_path / "r0.wav", tmp_path / "r1.wav"
+    wav0.write_bytes(b"RIFF0")
+    wav1.write_bytes(b"RIFF1")
+    pair = SimpleNamespace(model_path=wav0, mmproj_path=wav1, model_sha256="msha", mmproj_sha256="psha")
+
+    mgr = worker_mod.AsrWorkerManager(ws, gpu=GpuCoordinator())
+    monkeypatch.setattr(worker_mod, "ensure_llama_runtime", lambda *_a, **_kw: tmp_path)
+    monkeypatch.setattr(worker_mod, "inspect_local_asr_pair", lambda *_a, **_kw: pair)
+    monkeypatch.setattr(worker_mod, "ensure_asr_model_pair", lambda *_a, **_kw: pair)
+    monkeypatch.setattr(mgr, "_schedule_idle_shutdown", lambda *_a, **_kw: None)
+    monkeypatch.setattr(worker_mod, "terminate_process_tree", lambda _p, **_kw: True)
+
+    live_procs: list[object] = []
+    load_requests: list[tuple[int, int, bool, bool]] = []
+    fake_load_actual_override: dict[str, int] = {}
+
+    class _AliveProc:
+        def __init__(self) -> None:
+            self.alive = True
+            self.stdin = io.StringIO()
+            self.stdout = io.StringIO()
+            self.waited = False
+
+        def poll(self) -> int | None:
+            return None if self.alive else 0
+
+        def wait(self, timeout: float = 0.0) -> int:
+            self.waited = True
+            self.alive = False
+            return 0
+
+    def _fake_popen(*_a: object, **_kw: object) -> _AliveProc:
+        p = _AliveProc()
+        live_procs.append(p)
+        return p
+
+    def _fake_send(proc: object, payload: dict[str, object], **_kw: object) -> dict[str, object]:
+        if payload.get("op") == "load":
+            req_k = int(payload["n_seq_max"])
+            req_ctx = int(payload["n_ctx"])
+            req_u = bool(payload["kv_unified"])
+            req_auto = bool(payload["auto_fallback_parallel"])
+            load_requests.append((req_k, req_ctx, req_u, req_auto))
+            act_k = fake_load_actual_override.pop("k", req_k)
+            return {"ok": True, "n_seq_max": act_k, "n_ctx": req_ctx, "kv_unified": act_k > 1}
+        return {"ok": True, "segments": [{"start": 0.5, "end": 1.5, "text": "单块", "speaker": "S01"}]}
+
+    def _fake_batch(_proc: object, payload: dict[str, object], *, on_chunk_done: object, **_kw: object) -> dict[str, object]:
+        for item in payload["items"]:  # type: ignore[index]
+            on_chunk_done(
+                {
+                    "event": "chunk_done",
+                    "ok": True,
+                    "item_id": item["item_id"],
+                    "segments": [{"start": 0.5, "end": 1.5, "text": f"块{item['item_id']}", "speaker": "S01"}],
+                    "truncated_at_cap": False,
+                    "loop_detected": False,
+                    "degraded_ranges": [],
+                    "used_enhanced_retry": False,
+                }
+            )
+        return {"event": "batch_done", "ok": True}
+
+    def _dynamic_gpu(**_kw: object) -> GpuDeviceInfo:
+        # Simulate real GPU: when our warm worker is alive, free VRAM drops from 7250 MiB to 1700 MiB!
+        busy = mgr._proc is not None and mgr._proc.poll() is None
+        free_mb = 1700 if busy else 7250
+        return GpuDeviceInfo(0, "RTX 4060 Ti", total_mb=8188, free_mb=free_mb, used_mb=8188 - free_mb, backend="cuda", vendor="nvidia")
+
+    monkeypatch.setattr(worker_mod, "require_cuda_gpu", _dynamic_gpu)
+    monkeypatch.setattr(worker_mod, "allow_all_vulkan_discrete_devices", lambda _s: False)
+    monkeypatch.setattr(worker_mod.subprocess, "Popen", _fake_popen)
+    monkeypatch.setattr(mgr, "_send_command", _fake_send)
+    monkeypatch.setattr(mgr, "_send_batch_command", _fake_batch)
+
+    # 3a. Cold-start 1-chunk job loads K=1 (not 4-slot KV pool).
+    c_single = [AudioChunkSpec(index=0, start_s=0.0, end_s=10.0, duration_s=10.0, wav_path=wav0, pcm_sha256="s_one")]
+    mgr.transcribe_chunks(c_single, snap)
+    assert load_requests[-1][0] == 1 and mgr._loaded_cold_single is True
+
+    # 3b. Multi-chunk Job 1 shuts down cold-single K=1 BEFORE probing VRAM -> sees 7250 MiB -> loads K=4.
+    job1 = [
+        AudioChunkSpec(index=0, start_s=0.0, end_s=10.0, duration_s=10.0, wav_path=wav0, pcm_sha256="j1_0"),
+        AudioChunkSpec(index=1, start_s=10.0, end_s=20.0, duration_s=10.0, wav_path=wav1, pcm_sha256="j1_1"),
+    ]
+    mgr.transcribe_chunks(job1, snap)
+    assert load_requests[-1][0] == 4 and mgr._loaded_parallel == 4
+
+    # 3c. Continuous Job 2 & Job 3 reuse warm 4-slot worker directly (NO reload, stays 4 -> 4 -> 4!).
+    loads_before_cont = len(load_requests)
+    job2 = [
+        AudioChunkSpec(index=0, start_s=0.0, end_s=10.0, duration_s=10.0, wav_path=wav0, pcm_sha256="j2_0"),
+        AudioChunkSpec(index=1, start_s=10.0, end_s=20.0, duration_s=10.0, wav_path=wav1, pcm_sha256="j2_1"),
+    ]
+    job3 = [
+        AudioChunkSpec(index=0, start_s=0.0, end_s=10.0, duration_s=10.0, wav_path=wav0, pcm_sha256="j3_0"),
+        AudioChunkSpec(index=1, start_s=10.0, end_s=20.0, duration_s=10.0, wav_path=wav1, pcm_sha256="j3_1"),
+    ]
+    mgr.transcribe_chunks(job2, snap)
+    mgr.transcribe_chunks(job3, snap)
+    assert len(load_requests) == loads_before_cont and mgr._loaded_parallel == 4
+
+    # 3d. Auto OOM downgrade (requested 4 -> actual 2), then manual ASR_PARALLEL=4 triggers fresh reload!
+    mgr.shutdown()
+    fake_load_actual_override["k"] = 2
+    job4 = [
+        AudioChunkSpec(index=0, start_s=0.0, end_s=10.0, duration_s=10.0, wav_path=wav0, pcm_sha256="j4_0"),
+        AudioChunkSpec(index=1, start_s=10.0, end_s=20.0, duration_s=10.0, wav_path=wav1, pcm_sha256="j4_1"),
+    ]
+    mgr.transcribe_chunks(job4, snap)
+    assert mgr._loaded_parallel == 2
+
+    loads_before_man4 = len(load_requests)
+    job5 = [
+        AudioChunkSpec(index=0, start_s=0.0, end_s=10.0, duration_s=10.0, wav_path=wav0, pcm_sha256="j5_0"),
+        AudioChunkSpec(index=1, start_s=10.0, end_s=20.0, duration_s=10.0, wav_path=wav1, pcm_sha256="j5_1"),
+    ]
+    mgr.transcribe_chunks(job5, snap.with_overrides(ASR_PARALLEL=4))
+    assert len(load_requests) == loads_before_man4 + 1
+    assert load_requests[-1][0] == 4 and load_requests[-1][3] is False and mgr._loaded_parallel == 4
+
+    # 4. Forced shutdown skips the 4s graceful wait and terminates immediately.
+    slow_proc = _AliveProc()
+
+    def _slow_wait(timeout: float = 4.0) -> int:
+        time.sleep(timeout)
+        return 0
+
+    slow_proc.wait = _slow_wait  # type: ignore[method-assign]
+    mgr._proc = slow_proc  # type: ignore[assignment]
+    t0 = time.monotonic()
+    mgr.shutdown(force=True)
+    assert (time.monotonic() - t0) < 0.5
+
+    # 5. Deprecated local-translation `LLAMACPP_*` keys auto-prune cleanly while shared keys persist.
+    ws_cfg = WorkspacePaths(tmp_path / "cfg_prune")
+    ws_cfg.ensure_runtime_dirs()
+    ws_cfg.config_file.write_text(
+        json.dumps(
+            {
+                "LLAMACPP_PARALLEL": "8",
+                "LLAMACPP_CTX_SIZE": "4096",
+                "LLAMACPP_AUTO_DOWNLOAD": "1",
+                "LOCAL_TRANSLATION_PARALLEL": "12",
+            }
+        ),
+        encoding="utf-8",
+    )
+    snap_pruned = SettingsManager(ws_cfg).current()
+    assert snap_pruned.get("LOCAL_TRANSLATION_PARALLEL") == 12
+    assert snap_pruned.get("LLAMACPP_AUTO_DOWNLOAD") is True
+    disk_cfg = json.loads(ws_cfg.config_file.read_text(encoding="utf-8"))
+    assert "LLAMACPP_PARALLEL" not in disk_cfg and "LLAMACPP_CTX_SIZE" not in disk_cfg
+    assert disk_cfg["LOCAL_TRANSLATION_PARALLEL"] == "12"
+    assert disk_cfg["LLAMACPP_AUTO_DOWNLOAD"] == "1"
+
+    # 6. Three-tier native llama.cpp error classification:
+    #    fatal/device-lost/non-OOM abort immediately at K=4; CUDA/Vulkan/ggml OOM & empty log downgrade 4 -> 3 -> 2.
+    from asr.moss_ggml_engine import _llama_log_callback
+    from core.errors import AppError, FatalCudaError
+
+    def _run_native_case(native_msg: bytes | None, succeed_at: int = 2) -> tuple[list[int], str | None]:
+        eng_nat = MossGgmlEngine.__new__(MossGgmlEngine)
+        eng_nat.batch_ext = None
+        eng_nat.ctx = None
+        eng_nat.model = ctypes.c_void_p(1)
+        eng_nat.n_batch = 1024
+        eng_nat.n_ctx = 8192
+        eng_nat.n_seq_max = 1
+        eng_nat.kv_unified = False
+        calls: list[int] = []
+
+        class _NativeCaseLlama:
+            def llama_context_default_params(self) -> LlamaContextParams:
+                return LlamaContextParams()
+
+            def llama_init_from_model(self, _m: object, cp: LlamaContextParams) -> object:
+                calls.append(int(cp.n_seq_max))
+                if int(cp.n_seq_max) > succeed_at:
+                    if native_msg is not None:
+                        _llama_log_callback(4, native_msg, None)
+                    return None
+                return ctypes.c_void_p(123)
+
+            def llama_batch_ext_init(self, _ctx: object) -> object:
+                return ctypes.c_void_p(456)
+
+        eng_nat.l = _NativeCaseLlama()  # type: ignore[assignment]
+        try:
+            eng_nat._init_context_with_fallback(24576, n_seq_max=4, kv_unified=True, auto_fallback=True)
+            return calls, None
+        except RuntimeError as exc:
+            return calls, str(exc)
+
+    for abort_msg in (
+        b"ggml_cuda: CUDA error: illegal memory access",
+        b"ggml_vulkan: vk::DeviceLostError",
+        b"ggml_vulkan: VK_ERROR_DEVICE_LOST",
+        b"llama_context: invalid argument",
+    ):
+        c_abort, err_abort = _run_native_case(abort_msg)
+        assert c_abort == [4] and err_abort is not None, f"Expected immediate abort for {abort_msg!r}, got {c_abort}"
+
+    for oom_msg in (
+        b"CUDA error: out of memory",
+        b"CUDA compute capability 8.9: failed to allocate memory: out of memory",
+        b"failed to allocate memory: out of memory",
+        b"ggml_vulkan: VK_ERROR_OUT_OF_DEVICE_MEMORY",
+        None,
+    ):
+        c_oom, err_oom = _run_native_case(oom_msg, succeed_at=2)
+        assert c_oom == [4, 3, 2] and err_oom is None, f"Expected OOM downgrade for {oom_msg!r}, got {c_oom} / {err_oom}"
+
+    # Fatal native error followed by >8 OOM log lines must still abort immediately (never evicted by deque maxlen=8).
+    eng_flood = MossGgmlEngine.__new__(MossGgmlEngine)
+    eng_flood.batch_ext = None
+    eng_flood.ctx = None
+    eng_flood.model = ctypes.c_void_p(1)
+    eng_flood.n_batch = 1024
+    eng_flood.n_ctx = 8192
+    eng_flood.n_seq_max = 1
+    eng_flood.kv_unified = False
+    flood_calls: list[int] = []
+
+    class _FloodFatalLlama:
+        def llama_context_default_params(self) -> LlamaContextParams:
+            return LlamaContextParams()
+
+        def llama_init_from_model(self, _m: object, cp: LlamaContextParams) -> None:
+            flood_calls.append(int(cp.n_seq_max))
+            _llama_log_callback(4, b"ggml_cuda: illegal memory access", None)
+            for i in range(10):
+                _llama_log_callback(4, f"failed to allocate buffer {i}: out of memory".encode(), None)
+            return None
+
+    eng_flood.l = _FloodFatalLlama()  # type: ignore[assignment]
+    with pytest.raises(RuntimeError, match="illegal memory access"):
+        eng_flood._init_context_with_fallback(24576, n_seq_max=4, kv_unified=True, auto_fallback=True)
+    assert flood_calls == [4]
+
+    # 7. Stuck old worker failing `shutdown()` raises GPU_CLEANUP_PENDING without spawning a new worker.
+    stuck_proc = _AliveProc()
+    mgr._proc = stuck_proc  # type: ignore[assignment]
+    mgr._loaded_base_key = ("stale",)
+    mgr._loaded_parallel = 1
+    mgr._loaded_cold_single = True
+    monkeypatch.setattr(mgr, "shutdown", lambda **_kw: False)
+    spawns_before = len(live_procs)
+    with pytest.raises(AppError) as stuck_exc:
+        mgr.transcribe_chunks(
+            [
+                AudioChunkSpec(index=0, start_s=0.0, end_s=10.0, duration_s=10.0, wav_path=wav0, pcm_sha256="st0"),
+                AudioChunkSpec(index=1, start_s=10.0, end_s=20.0, duration_s=10.0, wav_path=wav1, pcm_sha256="st1"),
+            ],
+            snap,
+        )
+    assert stuck_exc.value.code == "GPU_CLEANUP_PENDING"
+    assert len(live_procs) == spawns_before
+
+    # 7b. Single-chunk timeout & batch timeout with stuck process immediately raise GPU_CLEANUP_PENDING (no 2nd worker).
+    class _HungStdout:
+        def __init__(self, release: object) -> None:
+            self._release = release
+
+        def readline(self) -> str:
+            self._release.wait(timeout=3.0)  # type: ignore[attr-defined]
+            return ""
+
+    import threading
+
+    for is_batch_timeout in (False, True):
+        release_ev = threading.Event()
+        gpu_to = GpuCoordinator()
+        mgr_to = worker_mod.AsrWorkerManager(ws, gpu=gpu_to)
+        monkeypatch.setattr(worker_mod, "terminate_process_tree", lambda _p, **_kw: False)
+
+        class _StuckTimeoutProc:
+            pid = 99999
+            stdin = io.StringIO()
+            stdout = _HungStdout(release_ev)
+
+            def poll(self) -> None:
+                return None
+
+        stuck_to_proc = _StuckTimeoutProc()
+        mgr_to._proc = stuck_to_proc  # type: ignore[assignment]
+        try:
+            with pytest.raises(AppError) as exc_to:
+                if is_batch_timeout:
+                    mgr_to._send_batch_command(
+                        stuck_to_proc,  # type: ignore[arg-type]
+                        {"op": "transcribe_batch", "items": []},
+                        activity_timeout_s=0.05,
+                        cancel_event=None,
+                        on_chunk_done=lambda _m: None,
+                    )
+                else:
+                    mgr_to._send_command(
+                        stuck_to_proc,  # type: ignore[arg-type]
+                        {"op": "transcribe"},
+                        timeout_s=0.05,
+                        cancel_event=None,
+                    )
+            assert exc_to.value.code == "GPU_CLEANUP_PENDING"
+            assert gpu_to.status_snapshot()["stuck"] is True
+        finally:
+            release_ev.set()
+
+    # 8. Fatal GPU error in batch OR serial path force-shuts down and clears worker state (no reuse!).
+    monkeypatch.undo()
+    mgr2 = worker_mod.AsrWorkerManager(ws, gpu=GpuCoordinator())
+    monkeypatch.setattr(worker_mod, "ensure_llama_runtime", lambda *_a, **_kw: tmp_path)
+    monkeypatch.setattr(worker_mod, "inspect_local_asr_pair", lambda *_a, **_kw: pair)
+    monkeypatch.setattr(worker_mod, "ensure_asr_model_pair", lambda *_a, **_kw: pair)
+    monkeypatch.setattr(worker_mod, "require_cuda_gpu", lambda **_kw: GpuDeviceInfo(0, "RTX 4060 Ti", total_mb=8188, free_mb=7250, used_mb=938, backend="cuda", vendor="nvidia"))
+    monkeypatch.setattr(worker_mod, "allow_all_vulkan_discrete_devices", lambda _s: False)
+    monkeypatch.setattr(worker_mod, "terminate_process_tree", lambda _p, **_kw: True)
+    monkeypatch.setattr(worker_mod.subprocess, "Popen", _fake_popen)
+    monkeypatch.setattr(mgr2, "_schedule_idle_shutdown", lambda *_a, **_kw: None)
+    monkeypatch.setattr(mgr2, "_send_command", _fake_send)
+    monkeypatch.setattr(
+        mgr2,
+        "_send_batch_command",
+        lambda *_a, **_kw: {"event": "batch_error", "ok": False, "fatal_cuda": True, "error": "CUDA error: illegal memory access"},
+    )
+    with pytest.raises(FatalCudaError):
+        mgr2.transcribe_chunks(
+            [
+                AudioChunkSpec(index=0, start_s=0.0, end_s=10.0, duration_s=10.0, wav_path=wav0, pcm_sha256="fb0"),
+                AudioChunkSpec(index=1, start_s=10.0, end_s=20.0, duration_s=10.0, wav_path=wav1, pcm_sha256="fb1"),
+            ],
+            snap,
+        )
+    assert mgr2._proc is None and mgr2._loaded_base_key is None
+
+    # Serial fatal_cuda also evicts worker state cleanly.
+    def _send_serial_fatal(_p: object, payload: dict[str, object], **_kw: object) -> dict[str, object]:
+        if payload.get("op") == "load":
+            return {"ok": True, "n_seq_max": 1, "n_ctx": 8192, "kv_unified": False}
+        return {"ok": False, "fatal_cuda": True, "error": "CUDA error: device-side assert"}
+
+    monkeypatch.setattr(mgr2, "_send_command", _send_serial_fatal)
+    with pytest.raises(FatalCudaError):
+        mgr2.transcribe_chunks(
+            [AudioChunkSpec(index=0, start_s=0.0, end_s=10.0, duration_s=10.0, wav_path=wav0, pcm_sha256="fs0")],
+            snap.with_overrides(ASR_PARALLEL=1),
+        )
+    assert mgr2._proc is None and mgr2._loaded_base_key is None

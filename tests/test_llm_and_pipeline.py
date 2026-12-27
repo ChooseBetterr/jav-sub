@@ -388,7 +388,7 @@ def test_vram_planner_adapts_slots_to_8gb_and_16gb_cards(
     assert plan_8g.ctx_per_slot == 2048 and 4 <= plan_8g.parallel <= 6
 
     # Pure single-cue mode (batch_size=1) uses 1024 ctx/slot and fits up to 8 slots on 8 GB.
-    snap_single = snap.with_overrides(LLAMACPP_TRANSLATION_BATCH_SIZE=1)
+    snap_single = snap.with_overrides(LOCAL_TRANSLATION_BATCH_SIZE=1)
     plan_8g_single = plan_llama_vram(tmp_path / "missing.gguf", snap_single)
     assert plan_8g_single.ctx_per_slot == 1024 and plan_8g_single.parallel == 8
 
@@ -766,15 +766,15 @@ def test_cache_model_identity_and_continuation_digest(
     gguf_b = tmp_path / "model-b.gguf"
     gguf_a.write_bytes(b"aaa")
     gguf_b.write_bytes(b"bbbbbb")
-    snap_a = mgr.save({"TRANSLATION_BACKEND": "llamacpp", "LLAMACPP_GGUF_PATH": str(gguf_a)})
-    snap_b = mgr.save({"TRANSLATION_BACKEND": "llamacpp", "LLAMACPP_GGUF_PATH": str(gguf_b)})
+    snap_a = mgr.save({"TRANSLATION_BACKEND": "llamacpp", "LOCAL_TRANSLATION_GGUF_PATH": str(gguf_a)})
+    snap_b = mgr.save({"TRANSLATION_BACKEND": "llamacpp", "LOCAL_TRANSLATION_GGUF_PATH": str(gguf_b)})
     assert translator_mod._cache_model_identity(ws, "llamacpp", snap_a) != translator_mod._cache_model_identity(ws, "llamacpp", snap_b)
 
     # Default-location GGUF replacement (even identical byte length) invalidates cache identity.
-    snap_def = mgr.save({"TRANSLATION_BACKEND": "llamacpp", "LLAMACPP_GGUF_PATH": ""})
-    def_dir = ws.models_dir / repo_dir_slug(str(snap_def.get("LLAMACPP_MODEL_REPO")))
+    snap_def = mgr.save({"TRANSLATION_BACKEND": "llamacpp", "LOCAL_TRANSLATION_GGUF_PATH": ""})
+    def_dir = ws.models_dir / repo_dir_slug(str(snap_def.get("LOCAL_TRANSLATION_MODEL_REPO")))
     def_dir.mkdir(parents=True, exist_ok=True)
-    def_file = def_dir / str(snap_def.get("LLAMACPP_MODEL_FILE"))
+    def_file = def_dir / str(snap_def.get("LOCAL_TRANSLATION_MODEL_FILE"))
     def_file.write_bytes(b"weights-v1")
     id_def1 = translator_mod._cache_model_identity(ws, "llamacpp", snap_def)
     def_file.write_bytes(b"weights-v2")
@@ -784,7 +784,7 @@ def test_cache_model_identity_and_continuation_digest(
     # Relative explicit path resolves against workspace root regardless of current working directory.
     rel_file = ws.root / "custom.gguf"
     rel_file.write_bytes(b"rel-v1")
-    snap_rel = mgr.save({"TRANSLATION_BACKEND": "llamacpp", "LLAMACPP_GGUF_PATH": "custom.gguf"})
+    snap_rel = mgr.save({"TRANSLATION_BACKEND": "llamacpp", "LOCAL_TRANSLATION_GGUF_PATH": "custom.gguf"})
     id_rel_root = translator_mod._cache_model_identity(ws, "llamacpp", snap_rel)
     other_cwd = tmp_path / "elsewhere"
     other_cwd.mkdir()
@@ -1880,6 +1880,9 @@ def test_vulkan_vram_planner_server_flags_and_cli_doctor(
     monkeypatch.setattr(vram_mod, "probe_amd_gpus", lambda: [amd_16g])
     plan_vk16 = plan_llama_vram(tmp_path / "missing.gguf", snap)
     assert plan_vk16.parallel == 8 and plan_vk16.ctx_per_slot == 2048
+    plan_vk16_manual = plan_llama_vram(tmp_path / "missing.gguf", snap.with_overrides(LOCAL_TRANSLATION_PARALLEL=16))
+    assert plan_vk16_manual.parallel == 16 and plan_vk16_manual.ctx_per_slot == 2048
+    assert snap.with_overrides(LOCAL_TRANSLATION_PARALLEL=17).get("LOCAL_TRANSLATION_PARALLEL") == 16
 
     amd_tight = GpuDeviceInfo(
         index=0,
@@ -2309,9 +2312,9 @@ def test_cli_agent_native_run_config_jobs_models_storage(
     assert ov["ASR_MODEL_REPO"] == "OpenMOSS-Team/MOSS-Transcribe-Diarize-GGUF"
     assert ov["ASR_MODEL_FILE"] == "MOSS-Transcribe-Diarize-BF16.gguf"
     assert ov["ASR_MMPROJ_FILE"] == "mmproj-MOSS-Transcribe-Diarize-BF16.gguf"
-    assert ov["ASR_MOSS_PROMPT"] == "Transcribe English"
-    assert ov["ASR_MOSS_HOTWORDS"] == "Alice"
-    assert ov["LLAMACPP_MODEL_FILE"] == "Hy-MT3-7B-Q8_0.gguf"
+    assert ov["ASR_PROMPT"] == "Transcribe English"
+    assert ov["ASR_HOTWORDS"] == "Alice"
+    assert ov["LOCAL_TRANSLATION_MODEL_FILE"] == "Hy-MT3-7B-Q8_0.gguf"
     assert ov["TRANSLATION_STYLE"] == "自然口语"
     assert "Alice-爱丽丝" in ov["TRANSLATION_CUSTOM_GLOSSARY"]
     assert ov["SUBTITLE_FILTER_VOCALISATIONS"] == "1"

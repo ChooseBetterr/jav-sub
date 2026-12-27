@@ -1310,7 +1310,7 @@ def test_amd_vulkan_gpu_discovery_dxgi_normalization_and_error_classification(
 
     # Default 7168 MiB floor (8 GB tier): rejects <= 6 GB GPUs while admitting 7949-8192 MiB 8 GB GPUs.
     assert gpu_mod.DEFAULT_MIN_PHYSICAL_VRAM_MB == 7168
-    assert snap_auto.get("ASR_MIN_PHYSICAL_VRAM_MB") == 7168
+    assert snap_auto.get("GPU_MIN_PHYSICAL_VRAM_MB") == 7168
     gpu_6g = gpu_mod.GpuDeviceInfo(index=0, name="RTX 2060", total_mb=6144, free_mb=5500, used_mb=644, compute_cap="7.5")
     monkeypatch.setattr(gpu_mod, "probe_nvidia_gpus", lambda: [gpu_6g])
     with pytest.raises(FatalCudaError, match="低于最低要求 7168 MB"):

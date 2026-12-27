@@ -671,6 +671,20 @@ def test_browser_e2e_interactive_clicks_sse_and_updater(
                         await asyncio.sleep(0.05)
                     assert (save_as_dir / "sample-a.ja.srt").is_file()
 
+                    # Open MKV soft-subtitle mux modal via `···` menu, switch to dual tracks, check layout, and close.
+                    await _eval("document.querySelector('.job-more-btn').click()")
+                    await asyncio.sleep(0.1)
+                    await _eval("document.querySelector('[data-menu-action=\"mux-mkv\"]').click()")
+                    assert await _eval("!document.getElementById('mux-modal').hidden") is True
+                    assert await _eval("document.getElementById('mux-output-dir').value") == ""
+                    assert await _eval("document.querySelectorAll('#mux-mode-segmented .seg-btn').length") == 4
+                    await _eval("document.querySelector('#mux-mode-segmented [data-mode=\"dual\"]').click()")
+                    assert await _eval("document.getElementById('mux-mode').value") == "dual"
+                    assert await _eval("!document.getElementById('mux-mode-hint').hidden") is True
+                    await _eval("document.getElementById('btn-mux-cancel').click()")
+                    await asyncio.sleep(0.1)
+                    assert await _eval("document.getElementById('mux-modal').hidden") is True
+
                     await _eval("document.querySelector('.job-more-btn').click()")
                     await asyncio.sleep(0.1)
                     await _eval("document.querySelector('[data-menu-action=\"retranslate\"]').click()")

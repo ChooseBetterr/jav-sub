@@ -726,7 +726,7 @@ def test_storage_config_driven_custom_moss_and_same_repo_quant_cleanup(tmp_path:
         },
         ref_name="main",
     )
-    snap_q8 = settings.save({"LLAMACPP_MODEL_FILE": "Hy-MT3-7B-Q8_0.gguf"})
+    snap_q8 = settings.save({"LOCAL_TRANSLATION_MODEL_FILE": "Hy-MT3-7B-Q8_0.gguf"})
     prot_q8 = build_storage_protection(ws, snap_q8)
     obs_q8 = {it["id"]: it for it in scan_storage(ws, snap_q8, prot_q8)["obsolete_models"]}
     q4_file_id = f"hub-file:tencent/Hy-MT3-7B-GGUF:{hymt_rev}:Hy-MT3-7B-Q4_K_M.gguf"
@@ -738,10 +738,10 @@ def test_storage_config_driven_custom_moss_and_same_repo_quant_cleanup(tmp_path:
     assert not hymt_files["Hy-MT3-7B-Q4_K_M.gguf"].exists()
     assert hymt_files["Hy-MT3-7B-Q8_0.gguf"].is_file()
 
-    # 6. Switching to an explicit external `LLAMACPP_GGUF_PATH` unprotects the old `tencent/Hy-MT3-7B-GGUF` Hub repo.
+    # 6. Switching to an explicit external `LOCAL_TRANSLATION_GGUF_PATH` unprotects the old `tencent/Hy-MT3-7B-GGUF` Hub repo.
     ext_gguf = tmp_path / "external_translator.gguf"
     ext_gguf.write_bytes(b"E" * 2048)
-    snap_ext = settings.save({"LLAMACPP_GGUF_PATH": str(ext_gguf)})
+    snap_ext = settings.save({"LOCAL_TRANSLATION_GGUF_PATH": str(ext_gguf)})
     prot_ext = build_storage_protection(ws, snap_ext)
     obs_ext = {it["id"]: it for it in scan_storage(ws, snap_ext, prot_ext)["obsolete_models"]}
     assert f"hub:tencent/Hy-MT3-7B-GGUF:{hymt_rev}" in obs_ext
@@ -823,8 +823,8 @@ def test_storage_audit_snapshot_stranger_sharded_gguf_and_web_reload(tmp_path: P
     settings = SettingsManager(ws)
     snap_shard = settings.save(
         {
-            "LLAMACPP_MODEL_REPO": "Vendor/Sharded-GGUF",
-            "LLAMACPP_MODEL_FILE": "model-Q8-00001-of-00002.gguf",
+            "LOCAL_TRANSLATION_MODEL_REPO": "Vendor/Sharded-GGUF",
+            "LOCAL_TRANSLATION_MODEL_FILE": "model-Q8-00001-of-00002.gguf",
         }
     )
     prot_shard = build_storage_protection(ws, snap_shard)
@@ -848,14 +848,14 @@ def test_storage_audit_snapshot_stranger_sharded_gguf_and_web_reload(tmp_path: P
     )
     settings.save(
         {
-            "LLAMACPP_MODEL_REPO": "tencent/Hy-MT3-7B-GGUF",
-            "LLAMACPP_MODEL_FILE": "Hy-MT3-7B-Q4_K_M.gguf",
+            "LOCAL_TRANSLATION_MODEL_REPO": "tencent/Hy-MT3-7B-GGUF",
+            "LOCAL_TRANSLATION_MODEL_FILE": "Hy-MT3-7B-Q4_K_M.gguf",
         }
     )
     rt = WebRuntime(paths=ws)
     try:
         # External CLI process updates config.json to Q8_0 after WebRuntime already started.
-        SettingsManager(ws).save({"LLAMACPP_MODEL_FILE": "Hy-MT3-7B-Q8_0.gguf"})
+        SettingsManager(ws).save({"LOCAL_TRANSLATION_MODEL_FILE": "Hy-MT3-7B-Q8_0.gguf"})
         web_sum = rt.storage_summary()
         web_obs = {it["id"]: it for it in web_sum["obsolete_models"]}
         assert not any("Q8_0" in k for k in web_obs)

@@ -27,9 +27,9 @@ def test_settings_precedence_and_bounds_validation(monkeypatch: pytest.MonkeyPat
             {
                 "TRANSLATION_BACKEND": "openai",
                 "SUBTITLE_LINGER_S": "-2.0",
-                "ASR_MOSS_DECODE_TOKENS_PER_SECOND": "-5.0",
+                "ASR_DECODE_TOKENS_PER_SECOND": "-5.0",
                 "ASR_MAX_NEW_TOKENS": "auto",
-                "LLAMACPP_CTX_SIZE": "8192",
+                "LOCAL_TRANSLATION_CTX_SIZE": "8192",
                 "API_KEY": "sk-1234567890abcdef",
             }
         ),
@@ -44,9 +44,9 @@ def test_settings_precedence_and_bounds_validation(monkeypatch: pytest.MonkeyPat
     # Cap-like setting clamps to minimum 0.0; rate setting falls back to default 22.0;
     # invalid opt_int falls back to None instead of clamping to 64.
     assert snap.get("SUBTITLE_LINGER_S") == 0.0
-    assert snap.get("ASR_MOSS_DECODE_TOKENS_PER_SECOND") == 22.0
+    assert snap.get("ASR_DECODE_TOKENS_PER_SECOND") == 22.0
     assert snap.get("ASR_MAX_NEW_TOKENS") is None
-    assert snap.get("LLAMACPP_CTX_SIZE") == 8192
+    assert snap.get("LOCAL_TRANSLATION_CTX_SIZE") == 8192
     assert mask_secret(snap.raw("API_KEY")) == "sk-1...cdef"
     assert len(snap.issues) == 3
 

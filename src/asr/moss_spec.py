@@ -127,7 +127,7 @@ def build_moss_prompt(
     hotwords: str = "",
     source_lang: str = "",
 ) -> str:
-    explicit = prompt_override.strip() or os.getenv("ASR_MOSS_PROMPT", "").strip()
+    explicit = prompt_override.strip() or os.getenv("ASR_PROMPT", "").strip()
     if explicit:
         base = explicit
     else:
@@ -136,7 +136,7 @@ def build_moss_prompt(
         if raw_lang and raw_lang.lower() != "auto":
             lang_label = _SOURCE_LANG_LABELS.get(raw_lang.lower(), raw_lang)
             base = f"{base}音频语言为{lang_label}，请保留原语言转写，不要翻译。"
-    hw = hotwords.strip() or os.getenv("ASR_MOSS_HOTWORDS", "").strip()
+    hw = hotwords.strip() or os.getenv("ASR_HOTWORDS", "").strip()
     if hw:
         return f"{base}热词提示：{hw}"
     return base

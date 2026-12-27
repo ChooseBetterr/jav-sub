@@ -31,6 +31,8 @@ def _isolated_workspace_root(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) ->
         monkeypatch.delenv(key, raising=False)
     # Remove any ambient project keys so tests start from clean defaults unless overridden.
     for key in list(os.environ.keys()):
-        if key.startswith(("ASR_", "LLAMACPP_", "SUBTITLE_", "PROXY_", "TRANSLATION_")):
+        if key.startswith(
+            ("ASR_", "AUDIO_", "GPU_", "LLAMACPP_", "LOCAL_TRANSLATION_", "SUBTITLE_", "PROXY_", "TRANSLATION_")
+        ):
             monkeypatch.delenv(key, raising=False)
     return ws_root

@@ -505,6 +505,10 @@ body {
   gap: 2px;
 }
 
+.segmented.segmented-4 {
+  grid-template-columns: repeat(4, 1fr);
+}
+
 .seg-btn {
   height: 27px;
   padding: 0 6px;
@@ -2176,4 +2180,33 @@ textarea {
   padding: 7px 10px;
   background: var(--bg-input);
   border-radius: var(--radius-md);
+}
+
+.mux-progress-box {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 9px 10px;
+  border-radius: var(--radius-md);
+  background: var(--bg-input);
+}
+
+.mux-progress-label {
+  font-size: 12px;
+  color: var(--text-secondary);
+}
+
+.mux-progress-track {
+  height: 5px;
+  border-radius: 999px;
+  background: var(--bg-grouped);
+  overflow: hidden;
+}
+
+.mux-progress-fill {
+  height: 100%;
+  width: 0%;
+  border-radius: 999px;
+  background: var(--accent);
+  transition: width 0.2s ease;
 }
