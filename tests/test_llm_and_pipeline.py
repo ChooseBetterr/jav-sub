@@ -212,6 +212,45 @@ def test_translator_narrows_truncated_batches_and_repairs_kana(
     repaired_out = translator.translate_cues(repair_cues, snap)
     assert repaired_out == ["修复成功", "正常译文"]
 
+    # API token budget starts at 8192 and doubles up to 32768 on single-cue truncation;
+    # multi-cue batch doubles once (8192 -> 16384) unless ceiling_store already caps at <= 8192.
+    single_budgets: list[int] = []
+
+    def _single_escalates(_msgs: Any, *, schema: dict[str, Any], token_budget: int, **_kw: Any) -> str:
+        ids = schema["properties"]["translations"]["items"]["properties"]["id"]["enum"]
+        single_budgets.append(token_budget)
+        if token_budget < 32768:
+            raise translator_mod.ResponseTruncatedError("truncated")
+        return json.dumps({"translations": [{"id": ids[0], "text": "单句放宽成功"}]}, ensure_ascii=False)
+
+    monkeypatch.setattr(translator_mod, "call_openai_chat", _single_escalates)
+    out_single = translator.translate_cues([{"id": 0, "text": "単文テスト"}], snap)
+    assert out_single == ["单句放宽成功"]
+    assert single_budgets == [8192, 16384, 32768]
+
+    # When ceiling_store caps the endpoint at 8192, a truncated multi-cue batch bisects immediately
+    # without sending a redundant 16384 retry that would clamp back to 8192.
+    from core.settings import normalize_base_url
+
+    translator.ceiling_store.record_ceiling(
+        normalize_base_url(snap.raw("OPENAI_COMPATIBILITY_BASE_URL")),
+        snap.raw("LLM_MODEL_NAME"),
+        8192,
+    )
+    clamped_calls: list[tuple[list[int], int]] = []
+
+    def _clamped_batch(_msgs: Any, *, schema: dict[str, Any], token_budget: int, **_kw: Any) -> str:
+        ids = list(schema["properties"]["translations"]["items"]["properties"]["id"]["enum"])
+        clamped_calls.append((ids, token_budget))
+        if len(ids) > 1:
+            raise translator_mod.ResponseTruncatedError("truncated")
+        return json.dumps({"translations": [{"id": ids[0], "text": f"译{ids[0]}"}]}, ensure_ascii=False)
+
+    monkeypatch.setattr(translator_mod, "call_openai_chat", _clamped_batch)
+    out_clamped = translator.translate_cues([{"id": 0, "text": "甲"}, {"id": 1, "text": "乙"}], snap)
+    assert out_clamped == ["译0", "译1"]
+    assert clamped_calls == [([0, 1], 8192), ([0], 8192), ([1], 8192)]
+
 
 def test_openai_chat_transport_endpoints_payload_and_errors(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
@@ -241,9 +280,20 @@ def test_openai_chat_transport_endpoints_payload_and_errors(
         == "https://proxy.example/v1/chat/completions"
     )
 
-    with pytest.raises(transport_mod.ResponseTruncatedError):
+    with pytest.raises(transport_mod.ResponseTruncatedError, match="API 输出达到 max_tokens 上限被截断"):
         transport_mod._extract_chat_completion_text(
             {"choices": [{"finish_reason": "length", "message": {"content": "{}"}}]}
+        )
+    with pytest.raises(transport_mod.ResponseTruncatedError, match="思考与输出总长度达到 max_tokens 上限被截断"):
+        transport_mod._extract_chat_completion_text(
+            {
+                "choices": [
+                    {
+                        "finish_reason": "length",
+                        "message": {"reasoning_content": "thinking...", "content": ""},
+                    }
+                ]
+            }
         )
     with pytest.raises(AppError) as refusal_exc:
         transport_mod._extract_chat_completion_text(

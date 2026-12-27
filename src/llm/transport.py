@@ -157,8 +157,15 @@ def _extract_chat_completion_text(data: dict[str, Any]) -> str:
     choice_err = first.get("error")
     if isinstance(choice_err, dict):
         _raise_embedded_api_error(choice_err)
+    msg = first.get("message") if isinstance(first.get("message"), dict) else {}
     finish_reason = str(first.get("finish_reason") or "").lower()
     if finish_reason == "length":
+        reasoning = msg.get("reasoning_content") or msg.get("reasoning")
+        has_reasoning = (isinstance(reasoning, str) and bool(reasoning.strip())) or (
+            isinstance(reasoning, list) and bool(reasoning)
+        )
+        if has_reasoning:
+            raise ResponseTruncatedError("API 思考与输出总长度达到 max_tokens 上限被截断")
         raise ResponseTruncatedError("API 输出达到 max_tokens 上限被截断")
     if finish_reason == "content_filter":
         raise AppError(
@@ -166,7 +173,6 @@ def _extract_chat_completion_text(data: dict[str, Any]) -> str:
             "API 服务商内容审查拒绝了本次翻译请求，建议更换无审查模型或使用本地翻译。",
         )
 
-    msg = first.get("message") if isinstance(first.get("message"), dict) else {}
     refusal = msg.get("refusal")
     if isinstance(refusal, str) and refusal.strip():
         raise AppError(

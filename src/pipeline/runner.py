@@ -273,13 +273,19 @@ class PipelineRunner:
                 "job_kind": job_kind,
                 "backend": "none" if skip_translation else snapshot.translation_backend,
             }
+            if skip_translation:
+                model_note = ""
+            elif snapshot.translation_backend == "openai":
+                model_note = f"，模型={snapshot.raw('LLM_MODEL_NAME').strip() or '未设置'}"
+            else:
+                model_note = f"，模型={snapshot.get('LLAMACPP_MODEL_FILE')}"
 
             if job_kind == "retranslate":
                 if skip_translation:
                     raise AppError("INVALID_MODE", "重新翻译仅支持译文或双语模式。")
                 if not source_gen_str:
                     raise AppError("CORRUPT_GENERATION", "缺少源任务归档路径，无法重新翻译。")
-                _log(f"开始重新翻译任务（模式={mode}，后端={snapshot.translation_backend}，跳过语音识别）")
+                _log(f"开始重新翻译任务（模式={mode}，后端={snapshot.translation_backend}{model_note}，跳过语音识别）")
                 _report_stage(StageId.PROBING.value, 0, 1)
                 cues, orig_meta = extract_source_cues_from_archive(Path(source_gen_str))
                 if orig_meta.get("video_duration_s") is not None:
@@ -293,7 +299,7 @@ class PipelineRunner:
                     raise AppError("INVALID_MODE", "导入日文 SRT 仅支持翻译输出（译文或双语模式）。")
                 if not video_path.is_file():
                     raise AppError("SRT_NOT_FOUND", f"找不到源字幕文件：{video_path}")
-                _log(f"开始日文 SRT 翻译任务（模式={mode}，后端={snapshot.translation_backend}）")
+                _log(f"开始日文 SRT 翻译任务（模式={mode}，后端={snapshot.translation_backend}{model_note}）")
                 _report_stage(StageId.PROBING.value, 0, 1)
                 cues = load_srt_file(video_path)
                 publish_meta["source_srt"] = video_path.name
@@ -302,7 +308,7 @@ class PipelineRunner:
                 if not video_path.is_file():
                     raise AppError("VIDEO_NOT_FOUND", f"找不到源视频文件：{video_path}")
 
-                _log(f"开始任务（模式={mode}，后端={'跳过翻译' if skip_translation else snapshot.translation_backend}）")
+                _log(f"开始任务（模式={mode}，后端={'跳过翻译' if skip_translation else snapshot.translation_backend}{model_note}）")
                 _report_stage(StageId.PROBING.value, 0, 1)
 
                 media_fp = compute_media_fingerprint(video_path)

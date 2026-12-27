@@ -391,15 +391,17 @@ def build_bounded_schema(
     }
 
 
+API_DEFAULT_RESPONSE_TOKEN_BUDGET = 8192
+API_MAX_RETRY_TOKEN_BUDGET = 32768
+
+
 def estimate_response_token_budget(
     cues: list[dict[str, Any]],
     requested_ids: list[int],
 ) -> int:
-    src_chars = sum(
-        len(str(cues[i].get("text", ""))) for i in requested_ids if 0 <= i < len(cues)
-    )
-    body_tokens = int(src_chars * 1.8) + 32 * len(requested_ids) + 64
-    return max(256, body_tokens)
+    """Return initial API `max_tokens` budget (8192 baseline; retries double up to 32768)."""
+    _ = (cues, requested_ids)
+    return API_DEFAULT_RESPONSE_TOKEN_BUDGET
 
 
 def map_hymt_target_lang(target_lang: str) -> tuple[str, bool]:

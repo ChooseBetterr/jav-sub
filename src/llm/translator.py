@@ -14,10 +14,11 @@ from core.errors import AppError, JobCancelledError
 from core.gpu import GpuCoordinator
 from core.hub import check_gguf_ready
 from core.paths import WorkspacePaths
-from core.settings import ConfigSnapshot
+from core.settings import ConfigSnapshot, normalize_base_url
 from llm.cache import FilmTranslationCache, build_film_cache_key
 from llm.local_server import LlamaServerManager
 from llm.prompt import (
+    API_MAX_RETRY_TOKEN_BUDGET,
     LOCAL_BATCH_DELIMITER,
     LOCAL_SCENE_GAP_S,
     NO_KANA_PLAIN_GBNF,
@@ -297,6 +298,9 @@ class SubtitleTranslator:
         term_female_raw = snapshot.term_female
         glossary_raw = snapshot.glossary
         full_prefix = None if len(cues) > 1800 else source_ctx.serialize_all()
+        base_url_norm = normalize_base_url(snapshot.raw("OPENAI_COMPATIBILITY_BASE_URL"))
+        model_name = snapshot.raw("LLM_MODEL_NAME").strip()
+        max_cfg_cap = int(snapshot.get("TRANSLATION_MAX_TOKENS", 65536))
 
         batches = plan_translation_batches(
             cues,
@@ -327,6 +331,7 @@ class SubtitleTranslator:
                 last_err: Exception | None = None
                 prev_truncated = False
                 resolved = False
+                budget = estimate_response_token_budget(cues, span_ids)
                 for attempt in range(3):
                     if cancel_event is not None and cancel_event.is_set():
                         raise JobCancelledError("任务已取消")
@@ -356,9 +361,9 @@ class SubtitleTranslator:
                         repair_hint=repair_hint,
                     )
                     schema = build_bounded_schema(span_ids)
-                    budget = estimate_response_token_budget(cues, span_ids)
-                    if is_single and attempt >= 1 and prev_truncated:
-                        budget = int(budget * (1.5 if attempt == 1 else 2.0))
+                    eff_budget = self.ceiling_store.clamp(
+                        base_url_norm, model_name, min(max_cfg_cap, budget)
+                    )
                     try:
                         raw = call_openai_chat(
                             messages,
@@ -382,7 +387,18 @@ class SubtitleTranslator:
                     except (ResponseTruncatedError, FormatRetryError) as exc:
                         last_err = exc
                         prev_truncated = isinstance(exc, ResponseTruncatedError)
-                        if not is_single and (prev_truncated or attempt >= 1):
+                        if prev_truncated:
+                            next_budget = min(API_MAX_RETRY_TOKEN_BUDGET, budget * 2)
+                            next_eff_budget = self.ceiling_store.clamp(
+                                base_url_norm, model_name, min(max_cfg_cap, next_budget)
+                            )
+                            if is_single:
+                                budget = next_budget
+                            elif attempt == 0 and next_eff_budget > eff_budget:
+                                budget = next_budget
+                            else:
+                                break
+                        elif not is_single and attempt >= 1:
                             break
 
                 if resolved:
