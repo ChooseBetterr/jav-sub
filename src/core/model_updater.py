@@ -25,7 +25,7 @@ from asr.moss_spec import (
 )
 from core.errors import AppError, JobCancelledError
 from core.events import AppEvent, EventBus
-from core.gpu import GpuCoordinator, resolve_gpu_backend_preference
+from core.gpu import GpuCoordinator, allow_all_vulkan_discrete_devices
 from core.hub import (
     DownloadProgressLogger,
     _find_local_gguf,
@@ -487,7 +487,7 @@ def collect_asr_model_protection(
             "active_pair": None,
         }
 
-    if active is None and manifest_path.is_file():
+    if active is None and manifest_path.is_file() and not is_custom_asr_model(snapshot):
         return {
             "ok": False,
             "reason": "当前语音模型清单指向的文件缺失，已暂禁旧模型清理。",
@@ -816,7 +816,7 @@ class AsrModelUpdateManager:
     def _default_trial_load(self, runtime_dir: Path, model_path: Path, mmproj_path: Path) -> None:
         from asr.moss_ggml_engine import MossGgmlEngine
 
-        allow_non_amd = resolve_gpu_backend_preference(self.settings.current()) == "vulkan"
+        allow_non_amd = allow_all_vulkan_discrete_devices(self.settings.current())
         engine = MossGgmlEngine(
             runtime_dir=runtime_dir,
             model_path=model_path,

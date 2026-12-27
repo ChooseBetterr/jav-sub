@@ -35,7 +35,7 @@ ROOT = (
     else Path(__file__).resolve().parent
 )
 
-USER_AGENT = "jav-sub/1.1.11"
+USER_AGENT = "jav-sub/1.1.12"
 GITHUB_LATEST_RELEASE_URL = "https://api.github.com/repos/jaykwok/jav-sub/releases/latest"
 PYPI_UV_JSON_URL = "https://pypi.org/pypi/uv/json"
 PYPI_PROBE_HOST_URL = "https://pypi.org/simple/"
@@ -67,7 +67,7 @@ FORBIDDEN_UPDATE_ROOTS = frozenset(
     {".venv", ".python", "models", "config", "outputs", "cache", "logs", "tmp", ".git"}
 )
 ALLOWED_RELEASE_HOSTS = ("github.com", "githubusercontent.com", "githubassets.com")
-CLI_PASSTHROUGH_SUBCOMMANDS = frozenset({"run", "doctor", "config"})
+CLI_PASSTHROUGH_SUBCOMMANDS = frozenset({"run", "doctor", "config", "jobs", "models", "storage"})
 
 _SEMVER_RE = re.compile(r"^v?(\d+)\.(\d+)\.(\d+)$")
 _VERSION_LINE_RE = re.compile(r'^\s*version\s*=\s*"([^"]+)"', re.M)
@@ -287,7 +287,7 @@ def read_local_version(base: Path = ROOT) -> str:
             return m.group(1).strip()
     except OSError:
         pass
-    return "1.1.11"
+    return "1.1.12"
 
 
 def parse_semver(raw: str) -> tuple[int, int, int] | None:

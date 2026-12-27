@@ -145,6 +145,8 @@ def build_srt_and_bilingual_records(
     *,
     mode: str = "zh",
     target_lang: str = "简体中文",
+    strip_punctuation: bool = False,
+    source_lang: str = "",
 ) -> tuple[str, list[dict[str, Any]]]:
     """Render SRT text and structured cue records for `zh` / `bilingual` / `ja_only`."""
     blocks: list[str] = []
@@ -158,8 +160,16 @@ def build_srt_and_bilingual_records(
             if translations is not None and idx < len(translations)
             else ""
         )
-        ja_styled = format_ja_cue(ja_raw)
-        tr_styled = format_target_cue(tr_raw, target_lang=target_lang) if mode != "ja_only" else ""
+        ja_styled = format_ja_cue(
+            ja_raw,
+            strip_punctuation=strip_punctuation,
+            source_lang=source_lang,
+        )
+        tr_styled = (
+            format_target_cue(tr_raw, target_lang=target_lang, strip_punctuation=strip_punctuation)
+            if mode != "ja_only"
+            else ""
+        )
 
         if mode == "ja_only":
             display_text = ja_styled

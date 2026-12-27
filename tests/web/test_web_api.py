@@ -199,7 +199,7 @@ def test_web_api_settings_readiness_and_job_routes_over_asgi(tmp_path: Path) -> 
             assert st_data["custom_glossary"] == "田中/タナカ-Tanaka"
             assert "TRANSLATION_GLOSSARY" not in json.loads(ws.config_file.read_text(encoding="utf-8"))
 
-            # Toggle vocalisation filter ON then OFF via /api/settings.
+            # Toggle vocalisation filter and punctuation stripping ON then OFF via /api/settings.
             r_voc_on = await client.post(
                 "/api/settings",
                 json={"SUBTITLE_FILTER_VOCALISATIONS": True},
@@ -212,6 +212,20 @@ def test_web_api_settings_readiness_and_job_routes_over_asgi(tmp_path: Path) -> 
             )
             assert r_voc_off.status_code == 200
             assert r_voc_off.json()["filter_vocalisations"] is False
+
+            assert r_voc_off.json()["strip_punctuation"] is False
+            r_punct_on = await client.post(
+                "/api/settings",
+                json={"SUBTITLE_STRIP_PUNCTUATION": True},
+            )
+            assert r_punct_on.status_code == 200
+            assert r_punct_on.json()["strip_punctuation"] is True
+            r_punct_off = await client.post(
+                "/api/settings",
+                json={"SUBTITLE_STRIP_PUNCTUATION": False},
+            )
+            assert r_punct_off.status_code == 200
+            assert r_punct_off.json()["strip_punctuation"] is False
 
             # In OpenAI mode, local Hy-MT3 model is no longer required.
             r_req2 = await client.get("/api/model-requirements?probe_cuda=false")
@@ -521,13 +535,13 @@ def test_storage_api_cleanup_paused_protection_and_mutual_exclusion(tmp_path: Pa
                 await client.post("/api/storage/clean", json={"categories": ["temp_and_uv"], "extra": 1})
             ).status_code == 422
 
-            # Corrupt config file_error disables unused model cleanup while keeping other categories usable.
-            rt.settings._file_error = "invalid json"
+            # Corrupt config file on disk disables unused model cleanup while keeping other categories usable.
+            ws.config_file.write_text("{invalid json", encoding="utf-8")
             r_err_sum = await client.get("/api/storage/summary")
             assert r_err_sum.status_code == 200
             assert r_err_sum.json()["obsolete_models"] == []
             assert "配置文件" in r_err_sum.json()["model_cleanup_disabled_reason"]
-            rt.settings._file_error = ""
+            ws.config_file.unlink()
 
             # Summary allows cleanup while all remaining jobs are paused and reports has_paused_jobs=True.
             r_sum = await client.get("/api/storage/summary")

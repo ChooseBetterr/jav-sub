@@ -16,6 +16,7 @@ from typing import Any
 from asr.cache import ASR_CACHE_DB_NAME, ASR_CACHE_SCHEMA
 from core.hub import (
     OFFICIAL_RETIRED_HF_REPOS,
+    delete_hub_obsolete_files,
     delete_hub_obsolete_revisions,
     find_local_gguf_safe,
     repo_dir_slug,
@@ -586,13 +587,17 @@ def build_storage_protection(
 
     protected_repos: set[str] = set()
     asr_repo = str(snapshot.get("ASR_MODEL_REPO", "") or "").strip()
-    if asr_repo and not active_in_managed:
+    asr_both_explicit = bool(
+        str(snapshot.raw("ASR_GGUF_PATH", "") or "").strip()
+        and str(snapshot.raw("ASR_MMPROJ_PATH", "") or "").strip()
+    )
+    if asr_repo and not active_in_managed and not asr_both_explicit:
         protected_repos.add(asr_repo.lower())
 
     llm_repo = str(snapshot.get("LLAMACPP_MODEL_REPO", "") or "").strip()
     llm_file = str(snapshot.get("LLAMACPP_MODEL_FILE", "") or "").strip()
     llm_explicit = str(snapshot.raw("LLAMACPP_GGUF_PATH", "") or "").strip()
-    if llm_repo:
+    if llm_repo and not llm_explicit:
         protected_repos.add(llm_repo.lower())
     if llm_explicit:
         cand = Path(llm_explicit).expanduser()
@@ -752,7 +757,7 @@ def _scan_obsolete_models(
                         )
                     )
 
-    # 2. `models/hub/`: strictly exact official managed HF repos via huggingface_hub.scan_cache_dir().
+    # 2. `models/hub/`: config-driven scan of unconfigured HF repos/revisions & unused GGUF files.
     hub_items, hub_ok = scan_hub_obsolete_revisions(
         paths.models_dir / "hub",
         workspace_root=paths.root,
@@ -767,11 +772,11 @@ def _scan_obsolete_models(
             items.append(
                 ObsoleteModelItem(
                     item_id=hitem.item_id,
-                    kind="hub",
+                    kind="hub_file" if hitem.filename else "hub",
                     label=hitem.label,
                     size_bytes=hitem.size_bytes,
                     file_count=hitem.file_count,
-                    path=hitem.repo_path,
+                    path=hitem.file_path if hitem.filename else hitem.repo_path,
                     repo_id=hitem.repo_id,
                     commit_hash=hitem.commit_hash,
                 )
@@ -792,7 +797,7 @@ def _scan_obsolete_models(
         is_superseded_moss_flat = (
             entry.is_dir(follow_symlinks=False)
             and low == _MOSS_FLAT_DIR_NAME
-            and protection.active_asr_in_managed
+            and protection.active_asr_present
         )
         if not (is_retired_flat_dir or is_retired_ctc_file or is_superseded_moss_flat):
             continue
@@ -1408,7 +1413,7 @@ def validate_cleanup_selection(
         mid = str(raw or "").strip()
         if not mid or ".." in mid or "\\" in mid:
             raise ValueError(f"非法的模型清理标识：{mid}")
-        if not (mid.startswith("asr-managed:") or mid.startswith("hub:") or mid.startswith("flat:")):
+        if not mid.startswith(("asr-managed:", "hub:", "hub-file:", "flat:")):
             raise ValueError(f"未知的模型清理标识：{mid}")
         if mid not in seen_models:
             seen_models.add(mid)
@@ -1449,6 +1454,7 @@ def clean_storage(
         obsolete_items, _reason = _scan_obsolete_models(paths, protection)
         by_id = {it.item_id: it for it in obsolete_items}
         hub_targets: list[tuple[str, str]] = []
+        hub_file_ids: list[str] = []
         managed_root = paths.models_dir / "asr-managed"
 
         for mid in clean_model_ids:
@@ -1458,6 +1464,9 @@ def clean_storage(
                 continue
             if item.kind == "hub":
                 hub_targets.append((item.repo_id, item.commit_hash))
+                continue
+            if item.kind == "hub_file":
+                hub_file_ids.append(item.item_id)
                 continue
             if item.kind == "asr_managed" and item.path is not None:
                 b, c, s = _delete_tree_safe(
@@ -1505,6 +1514,17 @@ def clean_storage(
             freed_bytes += hb
             deleted_files += hc
             skipped_files += hs
+        if hub_file_ids:
+            fb, fc, fs = delete_hub_obsolete_files(
+                paths.models_dir / "hub",
+                workspace_root=paths.root,
+                target_item_ids=hub_file_ids,
+                protected_files=set(protection.protected_model_files),
+                protected_repo_ids=set(protection.protected_hf_repos),
+            )
+            freed_bytes += fb
+            deleted_files += fc
+            skipped_files += fs
 
     return {
         "categories": clean_cats,

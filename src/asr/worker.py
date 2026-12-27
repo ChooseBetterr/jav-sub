@@ -31,9 +31,10 @@ from core.errors import (
     is_fatal_cuda_error,
 )
 from core.gpu import (
+    DEFAULT_MIN_PHYSICAL_VRAM_MB,
     GpuCoordinator,
+    allow_all_vulkan_discrete_devices,
     require_cuda_gpu,
-    resolve_gpu_backend_preference,
     terminate_process_tree,
 )
 from core.hub import ensure_llama_runtime
@@ -107,6 +108,7 @@ class AsrWorkerManager:
         *,
         model_sha256: str = "",
         mmproj_sha256: str = "",
+        gpu_index: int = 0,
         allow_non_amd_vulkan: bool = False,
         cancel_event: threading.Event | None,
         on_status: Callable[[str], None] | None = None,
@@ -117,6 +119,7 @@ class AsrWorkerManager:
             str(mmproj_path),
             str(model_sha256 or "").lower(),
             str(mmproj_sha256 or "").lower(),
+            int(gpu_index),
             bool(allow_non_amd_vulkan),
         )
         with self._lock:
@@ -141,6 +144,8 @@ class AsrWorkerManager:
         src_dir = str((self.paths.root / "src").resolve())
         env["PYTHONPATH"] = src_dir + os.pathsep + env.get("PYTHONPATH", "")
         env["PYTHONIOENCODING"] = "utf-8"
+        if int(gpu_index) > 0:
+            env["CUDA_DEVICE_ORDER"] = "PCI_BUS_ID"
 
         log_path = self.paths.logs_dir / f"asr-worker-{int(time.time())}.log"
         log_handle = log_path.open("a", encoding="utf-8")
@@ -170,7 +175,7 @@ class AsrWorkerManager:
                 "runtime_dir": str(runtime_dir),
                 "model_path": str(model_path),
                 "mmproj_path": str(mmproj_path),
-                "gpu_index": 0,
+                "gpu_index": int(gpu_index),
                 "allow_non_amd_vulkan": bool(allow_non_amd_vulkan),
             },
             timeout_s=180.0,
@@ -446,8 +451,13 @@ class AsrWorkerManager:
                     on_stage("asr_transcribing", total, total)
                 return self._flatten_global_segments(chunks, global_map)
 
-        min_vram = int(snapshot.get("ASR_MIN_PHYSICAL_VRAM_MB", 4096))
-        require_cuda_gpu(gpu_index=0, min_physical_vram_mb=min_vram, snapshot=snapshot)
+        min_vram = int(snapshot.get("ASR_MIN_PHYSICAL_VRAM_MB", DEFAULT_MIN_PHYSICAL_VRAM_MB))
+        selected_gpu = require_cuda_gpu(gpu_index=0, min_physical_vram_mb=min_vram, snapshot=snapshot)
+        worker_gpu_index = (
+            int(selected_gpu.index)
+            if selected_gpu is not None and getattr(selected_gpu, "backend", "") == "cuda"
+            else 0
+        )
 
         if on_stage is not None:
             on_stage("asr_loading", 0, 1)
@@ -483,6 +493,7 @@ class AsrWorkerManager:
         prompt = build_moss_prompt(
             snapshot.raw("ASR_MOSS_PROMPT"),
             snapshot.raw("ASR_MOSS_HOTWORDS"),
+            source_lang=snapshot.asr_source_lang,
         )
         timeout_s = float(snapshot.get("ASR_MOSS_TRANSCRIPTION_TIMEOUT_S", 600.0))
         tok_per_s = float(snapshot.get("ASR_MOSS_DECODE_TOKENS_PER_SECOND", 22.0))
@@ -495,7 +506,7 @@ class AsrWorkerManager:
         seams: list[dict[str, Any]] = pre_seams
         global_map = {}
 
-        allow_non_amd_vk = resolve_gpu_backend_preference(snapshot) == "vulkan"
+        allow_non_amd_vk = allow_all_vulkan_discrete_devices(snapshot)
 
         with self.gpu.lease(
             "asr",
@@ -508,6 +519,7 @@ class AsrWorkerManager:
                 mmproj_path,
                 model_sha256=model_sha256,
                 mmproj_sha256=mmproj_sha256,
+                gpu_index=worker_gpu_index,
                 allow_non_amd_vulkan=allow_non_amd_vk,
                 cancel_event=cancel_event,
                 on_status=on_status,
@@ -538,6 +550,7 @@ class AsrWorkerManager:
                             mmproj_path,
                             model_sha256=model_sha256,
                             mmproj_sha256=mmproj_sha256,
+                            gpu_index=worker_gpu_index,
                             allow_non_amd_vulkan=allow_non_amd_vk,
                             cancel_event=cancel_event,
                         )

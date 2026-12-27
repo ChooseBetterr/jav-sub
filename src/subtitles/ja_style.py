@@ -5,6 +5,8 @@ from __future__ import annotations
 import re
 import unicodedata
 
+from core.settings import is_default_japanese_source
+
 _FULLWIDTH_EAW = frozenset({"W", "F", "A"})
 HALFWIDTH_SPACE = " "
 FULLWIDTH_SPACE = "　"
@@ -21,6 +23,47 @@ _BREAK_AFTER_FREE = frozenset("？！…」』）】》〉”’")
 _BREAK_BEFORE_BAD = frozenset("ぁぃぅぇぉっゃゅょゎァィゥェォッャュョヮー〜～？！…、。」』）】》〉”’々ゝゞ")
 _BREAK_AFTER_BAD = frozenset("「『（【《〈“‘(")
 _LINE_OVERFLOW_WEIGHT = 100.0
+_STRIP_EXTRA_SYMBOLS = frozenset("~～〜♪♫♬♩★☆♥♡|｜─━═")
+
+
+def _is_kana_letter(ch: str) -> bool:
+    return ("\u3041" <= ch <= "\u3096") or ("\u30a1" <= ch <= "\u30fa")
+
+
+def strip_subtitle_punctuation(text: str) -> str:
+    """Replace punctuation and decorative dashes/symbols with spaces while preserving numbers, contractions, and kana `ー`."""
+    raw = str(text or "").replace("\\n", "\n")
+    out_lines: list[str] = []
+    for line in raw.split("\n"):
+        chars: list[str] = []
+        n = len(line)
+        for i, ch in enumerate(line):
+            prev_ch = line[i - 1] if i > 0 else ""
+            next_ch = line[i + 1] if i + 1 < n else ""
+            if ch == "ー":
+                # Keep single Japanese prolonged sound mark after kana (e.g. ラーメン), strip standalone/repeated dashes.
+                if _is_kana_letter(prev_ch) and next_ch != "ー":
+                    chars.append(ch)
+                else:
+                    chars.append(" ")
+                continue
+            if ch in (".", ",", ":") and prev_ch.isascii() and prev_ch.isdigit() and next_ch.isascii() and next_ch.isdigit():
+                chars.append(ch)
+                continue
+            if ch == "%" and prev_ch.isascii() and prev_ch.isdigit():
+                chars.append(ch)
+                continue
+            if ch in ("'", "’") and prev_ch.isascii() and prev_ch.isalpha() and next_ch.isascii() and next_ch.isalpha():
+                chars.append(ch)
+                continue
+            if ch in _STRIP_EXTRA_SYMBOLS or unicodedata.category(ch).startswith("P"):
+                chars.append(" ")
+                continue
+            chars.append(ch)
+        cleaned = _SPACE_RUN_RE.sub(" ", "".join(chars)).strip()
+        if cleaned:
+            out_lines.append(cleaned)
+    return "\n".join(out_lines)
 
 
 def _collapse_spaces(line: str) -> str:
@@ -105,9 +148,30 @@ def wrap_ja_subtitle_text(text: str, *, line_max_units: float = 13.0) -> str:
     return f"{top}\n{bottom}"
 
 
-def format_ja_cue(text: str, *, line_max_units: float = 13.0) -> str:
+def _normalize_generic_source_text(text: str) -> str:
+    normalized = _MARKUP_TAG_RE.sub("", str(text or ""))
+    lines = [_SPACE_RUN_RE.sub(" ", line).strip() for line in normalized.replace("\\n", "\n").split("\n")]
+    return "\n".join(line for line in lines if line)
+
+
+def format_ja_cue(
+    text: str,
+    *,
+    line_max_units: float = 13.0,
+    strip_punctuation: bool = False,
+    source_lang: str = "",
+) -> str:
+    ja_source = is_default_japanese_source(source_lang)
+    norm_fn = normalize_ja_subtitle_text if ja_source else _normalize_generic_source_text
+    eff_max_units = line_max_units if ja_source else max(line_max_units, 21.0)
     # Preserve explicit multi-speaker dialogue lines (starting with `—` or `-`) intact.
     raw_lines = [ln.strip() for ln in str(text or "").replace("\\n", "\n").split("\n") if ln.strip()]
     if len(raw_lines) == 2 and all(ln.startswith(("—", "―", "-")) for ln in raw_lines):
-        return "\n".join(normalize_ja_subtitle_text(ln) for ln in raw_lines)
-    return wrap_ja_subtitle_text(normalize_ja_subtitle_text(text), line_max_units=line_max_units)
+        if strip_punctuation:
+            stripped = [strip_subtitle_punctuation(norm_fn(ln)) for ln in raw_lines]
+            return "\n".join(ln for ln in stripped if ln)
+        return "\n".join(norm_fn(ln) for ln in raw_lines)
+    normalized = norm_fn(text)
+    if strip_punctuation:
+        normalized = strip_subtitle_punctuation(normalized)
+    return wrap_ja_subtitle_text(normalized, line_max_units=eff_max_units)

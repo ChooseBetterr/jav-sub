@@ -1,4 +1,4 @@
-"""GPU discovery (NVIDIA CUDA / AMD Vulkan), VRAM admission, and exclusive ASR/LLM arbitration."""
+"""GPU discovery (NVIDIA CUDA / AMD & Intel Vulkan), VRAM admission, and exclusive ASR/LLM arbitration."""
 
 from __future__ import annotations
 
@@ -6,6 +6,7 @@ import contextlib
 import ctypes
 import logging
 import os
+import re
 import shutil
 import subprocess
 import threading
@@ -33,6 +34,14 @@ _DXGI_VENDOR_MAP: dict[int, str] = {
 GGML_BACKEND_DEVICE_TYPE_GPU = 1
 
 
+_MIN_CUDA13_COMPUTE_CAP = (7, 5)
+DEFAULT_MIN_PHYSICAL_VRAM_MB = 7168
+_LEGACY_NVIDIA_NAME_RE = re.compile(
+    r"\b(?:GTX\s*(?:10\d\d|9\d\d|7\d\d|6\d\d)|GT\s*10\d\d|TITAN\s*(?:X|Xp|V)|Quadro\s*(?:P|M|K)\d+|Tesla\s*(?:P|M|K|V)\d+)\b",
+    re.IGNORECASE,
+)
+
+
 @dataclass(frozen=True)
 class GpuDeviceInfo:
     index: int
@@ -45,6 +54,28 @@ class GpuDeviceInfo:
     vendor: str = "nvidia"
     runtime_name: str = ""
     memory_kind: str = "dedicated"
+    compute_cap: str = ""
+
+
+def parse_compute_cap(raw: str) -> tuple[int, int] | None:
+    """Parse an NVIDIA compute capability string like `'6.1'` or `'8.9'` into `(major, minor)`."""
+    text = str(raw or "").strip()
+    if not text or "." not in text:
+        return None
+    parts = text.split(".", 1)
+    if parts[0].isdigit() and parts[1].isdigit():
+        return (int(parts[0]), int(parts[1]))
+    return None
+
+
+def supports_cuda13(gpu: GpuDeviceInfo) -> bool:
+    """Return True when an NVIDIA GPU meets CUDA 13 minimum compute capability (`>= 7.5`, Turing+)."""
+    parsed = parse_compute_cap(gpu.compute_cap)
+    if parsed is not None:
+        return parsed >= _MIN_CUDA13_COMPUTE_CAP
+    if gpu.name and _LEGACY_NVIDIA_NAME_RE.search(gpu.name):
+        return False
+    return True
 
 
 def find_nvidia_smi() -> str | None:
@@ -68,7 +99,7 @@ def probe_nvidia_gpus() -> list[GpuDeviceInfo]:
         proc = subprocess.run(
             [
                 exe,
-                "--query-gpu=index,name,memory.total,memory.free,memory.used,driver_version",
+                "--query-gpu=index,name,memory.total,memory.free,memory.used,driver_version,compute_cap",
                 "--format=csv,noheader,nounits",
             ],
             capture_output=True,
@@ -78,6 +109,20 @@ def probe_nvidia_gpus() -> list[GpuDeviceInfo]:
             timeout=8,
             **_no_window_kwargs(),
         )
+        if proc.returncode != 0:
+            proc = subprocess.run(
+                [
+                    exe,
+                    "--query-gpu=index,name,memory.total,memory.free,memory.used,driver_version",
+                    "--format=csv,noheader,nounits",
+                ],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=8,
+                **_no_window_kwargs(),
+            )
     except (OSError, subprocess.SubprocessError):
         return []
     if proc.returncode != 0:
@@ -95,6 +140,7 @@ def probe_nvidia_gpus() -> list[GpuDeviceInfo]:
             free = int(float(parts[3]))
             used = int(float(parts[4]))
             driver = parts[5] if len(parts) > 5 else ""
+            compute_cap = parts[6] if len(parts) > 6 else ""
         except ValueError:
             continue
         all_gpus.append(
@@ -105,6 +151,7 @@ def probe_nvidia_gpus() -> list[GpuDeviceInfo]:
                 free_mb=free,
                 used_mb=used,
                 driver_version=driver,
+                compute_cap=compute_cap,
             )
         )
 
@@ -123,6 +170,7 @@ def probe_nvidia_gpus() -> list[GpuDeviceInfo]:
                         free_mb=src.free_mb,
                         used_mb=src.used_mb,
                         driver_version=src.driver_version,
+                        compute_cap=src.compute_cap,
                     )
                 )
         return allowed
@@ -340,15 +388,43 @@ def probe_amd_gpus() -> list[GpuDeviceInfo]:
     ]
 
 
+_INTEL_DISCRETE_MIN_VRAM_MB = 1024
+
+
+def vulkan_device_rank(total_mb: int, vendor_rank: int) -> tuple[int, int, int]:
+    """Shared Vulkan ranking key: GiB tier first, then vendor preference (AMD > Intel > other), then exact MiB."""
+    mb = max(0, int(total_mb))
+    return (round(mb / 1024.0), int(vendor_rank), mb)
+
+
+def _vulkan_dxgi_sort_key(item: dict[str, Any]) -> tuple[int, int, int]:
+    total_mb = int(item.get("total_mb", 0) or 0)
+    vendor = str(item.get("vendor") or "").lower()
+    vendor_rank = 2 if vendor == "amd" else (1 if vendor == "intel" else 0)
+    return vulkan_device_rank(total_mb, vendor_rank)
+
+
 def probe_vulkan_gpus(*, include_non_amd: bool = False) -> list[GpuDeviceInfo]:
-    """Return hardware GPUs eligible for the Vulkan backend."""
-    if not include_non_amd:
-        return probe_amd_gpus()
-    hw_items = list(_enum_dxgi_hardware_adapters())
-    hw_items.sort(
-        key=lambda item: (1 if item.get("vendor") == "amd" else 0, int(item["total_mb"])),
-        reverse=True,
-    )
+    """Return hardware GPUs eligible for the Vulkan backend.
+
+    In `auto` mode (`include_non_amd=False`), discovers AMD GPUs plus Intel discrete GPUs
+    (`DedicatedVideoMemory >= 1024 MiB`, excluding 128 MiB UHD/Iris integrated graphics).
+    When `include_non_amd=True` (`GPU_BACKEND=vulkan`), includes all hardware DXGI adapters.
+    """
+    raw_items = list(_enum_dxgi_hardware_adapters())
+    if include_non_amd:
+        hw_items = raw_items
+    else:
+        hw_items = [
+            item
+            for item in raw_items
+            if item.get("vendor") == "amd"
+            or (
+                item.get("vendor") == "intel"
+                and int(item.get("total_mb", 0) or 0) >= _INTEL_DISCRETE_MIN_VRAM_MB
+            )
+        ]
+    hw_items.sort(key=_vulkan_dxgi_sort_key, reverse=True)
     return [
         GpuDeviceInfo(
             index=idx,
@@ -396,12 +472,15 @@ def select_ggml_discrete_devices(
         if backend == "vulkan":
             if not upper_name.startswith("VULKAN"):
                 continue
-            is_amd = 1 if ("amd" in desc.lower() or "radeon" in desc.lower()) else 0
-            if not allow_non_amd_vulkan and not is_amd:
+            desc_l = desc.lower()
+            is_amd = "amd" in desc_l or "radeon" in desc_l
+            is_intel = "intel" in desc_l or "arc" in desc_l
+            vendor_rank = 2 if is_amd else (1 if is_intel else 0)
+            if not allow_non_amd_vulkan and vendor_rank == 0:
                 continue
             matched.append(
                 (
-                    is_amd,
+                    vendor_rank,
                     total_mb,
                     {
                         "name": name,
@@ -433,7 +512,7 @@ def select_ggml_discrete_devices(
     if not matched:
         return ([], "")
     if backend == "vulkan":
-        matched.sort(key=lambda item: (item[0], item[1]), reverse=True)
+        matched.sort(key=lambda item: vulkan_device_rank(item[1], item[0]), reverse=True)
     ordered = [item[2] for item in matched]
     return (ordered, str(ordered[0]["name"]))
 
@@ -469,23 +548,56 @@ def ggml_device_to_gpu_info(dev: dict[str, Any], *, index: int = 0) -> GpuDevice
     )
 
 
+def allow_all_vulkan_discrete_devices(snapshot: Any | None = None) -> bool:
+    """Return True when Vulkan runtime may select any discrete GPU (forced vulkan or legacy NVIDIA fallback)."""
+    if resolve_gpu_backend_preference(snapshot) == "vulkan":
+        return True
+    nv = probe_nvidia_gpus()
+    return bool(nv) and not any(supports_cuda13(g) for g in nv)
+
+
+def _legacy_nvidia_as_vulkan(nv_gpus: list[GpuDeviceInfo]) -> list[GpuDeviceInfo]:
+    """Convert pre-Turing NVIDIA GPUs (compute_cap < 7.5) into Vulkan fallback candidates."""
+    ordered = sorted(nv_gpus, key=lambda g: g.total_mb, reverse=True)
+    return [
+        GpuDeviceInfo(
+            index=idx,
+            name=g.name,
+            total_mb=g.total_mb,
+            free_mb=g.free_mb,
+            used_mb=g.used_mb,
+            driver_version=g.driver_version,
+            backend="vulkan",
+            vendor="nvidia",
+            runtime_name=g.runtime_name,
+            memory_kind=g.memory_kind,
+            compute_cap=g.compute_cap,
+        )
+        for idx, g in enumerate(ordered)
+    ]
+
+
 def probe_gpus(snapshot: Any | None = None) -> list[GpuDeviceInfo]:
-    """Discover eligible GPUs according to `GPU_BACKEND` (`auto`: NVIDIA CUDA first, else AMD Vulkan)."""
+    """Discover eligible GPUs according to `GPU_BACKEND` (`auto`: CUDA 13 NVIDIA first, else Vulkan fallback)."""
     pref = resolve_gpu_backend_preference(snapshot)
     if pref == "cuda":
         return probe_nvidia_gpus()
     if pref == "vulkan":
         return probe_vulkan_gpus(include_non_amd=True)
     nv = probe_nvidia_gpus()
+    nv_cuda13 = [g for g in nv if supports_cuda13(g)]
+    if nv_cuda13:
+        return nv_cuda13
     if nv:
-        return nv
-    return probe_amd_gpus()
+        vk_all = probe_vulkan_gpus(include_non_amd=True)
+        return vk_all if vk_all else _legacy_nvidia_as_vulkan(nv)
+    return probe_vulkan_gpus(include_non_amd=False)
 
 
 def require_cuda_gpu(
     *,
     gpu_index: int = 0,
-    min_physical_vram_mb: int = 4096,
+    min_physical_vram_mb: int = DEFAULT_MIN_PHYSICAL_VRAM_MB,
     snapshot: Any | None = None,
 ) -> GpuDeviceInfo:
     pref = resolve_gpu_backend_preference(snapshot)
@@ -497,10 +609,10 @@ def require_cuda_gpu(
             )
         if pref == "vulkan":
             raise FatalCudaError(
-                "未检测到可用的 AMD Vulkan 独立显卡（已禁用 CPU 回退），请检查显卡与驱动。"
+                "未检测到可用的 Vulkan 独立显卡（已禁用 CPU 回退），请检查显卡与驱动。"
             )
         raise FatalCudaError(
-            "未检测到可用的 NVIDIA (CUDA) 或 AMD (Vulkan) 独立显卡（已禁用 CPU 回退），请检查显卡与驱动。"
+            "未检测到可用的 NVIDIA (CUDA) 或 AMD / Intel (Vulkan) 独立显卡（已禁用 CPU 回退），请检查显卡与驱动。"
         )
     if gpu_index < 0 or gpu_index >= len(gpus):
         backend_label = "Vulkan" if gpus[0].backend == "vulkan" else "CUDA"
@@ -508,6 +620,12 @@ def require_cuda_gpu(
             f"请求的 {backend_label} 设备编号 {gpu_index} 超出可用显卡数量（共 {len(gpus)} 张）。"
         )
     dev = gpus[gpu_index]
+    if pref == "cuda" and dev.backend == "cuda" and not supports_cuda13(dev):
+        cap_label = dev.compute_cap or "未知"
+        raise FatalCudaError(
+            f"显卡 {dev.name}（计算能力 {cap_label}）不支持 CUDA 13；"
+            "请将 GPU_BACKEND 设为 auto 或 vulkan 以自动使用 Vulkan 后端。"
+        )
     if dev.total_mb < min_physical_vram_mb:
         raise FatalCudaError(
             f"显卡 {dev.name} 物理显存为 {dev.total_mb} MB，低于最低要求 {min_physical_vram_mb} MB。"

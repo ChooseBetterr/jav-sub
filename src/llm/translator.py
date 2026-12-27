@@ -14,7 +14,7 @@ from core.errors import AppError, JobCancelledError
 from core.gpu import GpuCoordinator
 from core.hub import check_gguf_ready
 from core.paths import WorkspacePaths
-from core.settings import ConfigSnapshot, normalize_base_url
+from core.settings import ConfigSnapshot, is_default_japanese_source, normalize_base_url
 from llm.cache import FilmTranslationCache, build_film_cache_key
 from llm.local_server import LlamaServerManager
 from llm.prompt import (
@@ -165,6 +165,7 @@ class SubtitleTranslator:
             return []
 
         backend = snapshot.translation_backend
+        source_lang = snapshot.asr_source_lang
         target_lang = snapshot.target_lang
         style_raw = snapshot.translation_style
         term_male_raw = snapshot.term_male
@@ -175,6 +176,7 @@ class SubtitleTranslator:
             target_lang=target_lang,
             term_male=term_male_raw,
             term_female=term_female_raw,
+            source_lang=source_lang,
         )
 
         def _open_cache(mid: str) -> tuple[FilmTranslationCache, dict[int, str], list[int]]:
@@ -187,6 +189,7 @@ class SubtitleTranslator:
                 style=style_raw,
                 term_male=term_male_raw,
                 term_female=term_female_raw,
+                source_lang=source_lang,
             )
             store = FilmTranslationCache(self.paths.llm_cache_dir, fkey)
             cached = store.get_all()
@@ -292,6 +295,8 @@ class SubtitleTranslator:
         on_stage: Callable[[str, int, int], None] | None,
     ) -> None:
         total = len(cues)
+        source_lang = snapshot.asr_source_lang
+        ja_source = is_default_japanese_source(source_lang)
         target_lang = snapshot.target_lang
         style_raw = snapshot.translation_style
         term_male_raw = snapshot.term_male
@@ -355,6 +360,7 @@ class SubtitleTranslator:
                         style=style_raw,
                         term_male=term_male_raw,
                         term_female=term_female_raw,
+                        source_lang=source_lang,
                         full_prefix_json=full_prefix if eff_radius > 0 else None,
                         focus_radius=eff_radius,
                         focus_context_chars=eff_ctx,
@@ -464,7 +470,11 @@ class SubtitleTranslator:
         for r_batch in repair_batches:
             if cancel_event is not None and cancel_event.is_set():
                 raise JobCancelledError("任务已取消")
-            hint = "上一次译文存在假名残留、照抄日文原文或漏用术语表，请完整自然地译为目标语言。"
+            hint = (
+                "上一次译文存在假名残留、照抄日文原文或漏用术语表，请完整自然地译为目标语言。"
+                if ja_source
+                else "上一次译文存在照抄原文或漏用术语表，请完整自然地译为目标语言。"
+            )
             try:
                 stage1 = _translate_span(r_batch, repair_hint=hint)
                 accepted: dict[int, str] = {}
@@ -505,7 +515,11 @@ class SubtitleTranslator:
                 try:
                     stage2 = _translate_span(
                         still_kana_or_echo,
-                        repair_hint="严禁输出任何日文平假名或片假名，必须完全翻译为目标语言。",
+                        repair_hint=(
+                            "严禁输出任何日文平假名或片假名，必须完全翻译为目标语言。"
+                            if ja_source
+                            else "严禁照抄原文，必须完整自然地翻译为目标语言。"
+                        ),
                     )
                     translations.update(stage2)
                     cache.update_many(stage2)
@@ -551,12 +565,14 @@ class SubtitleTranslator:
         on_stage: Callable[[str, int, int], None] | None,
     ) -> None:
         total = len(cues)
+        source_lang = snapshot.asr_source_lang
+        ja_source = is_default_japanese_source(source_lang)
         target_lang = snapshot.target_lang
         style_raw = snapshot.translation_style
         _official_lang, use_zh = map_hymt_target_lang(target_lang)
-        allow_no_kana_grammar = is_chinese_target(target_lang) or target_lang.strip().lower() in (
-            "english",
-            "en",
+        allow_no_kana_grammar = ja_source and (
+            is_chinese_target(target_lang)
+            or target_lang.strip().lower() in ("english", "en")
         )
 
         batches = plan_translation_batches(
@@ -708,16 +724,28 @@ class SubtitleTranslator:
             on_stage("repairing", 0, len(suspect_ids))
 
         repaired_done = 0
-        stage1_hint = (
-            "上一次译文存在假名残留、照抄日文原文或漏用术语表，请完整自然地译为目标语言。"
-            if use_zh
-            else "The previous translation retained kana, echoed Japanese, or missed glossary terms; translate completely and naturally."
-        )
-        stage2_hint = (
-            "严禁输出任何日文平假名或片假名，必须完全翻译为目标语言。"
-            if use_zh
-            else "Never output any Japanese hiragana or katakana; translate completely into the target language."
-        )
+        if ja_source:
+            stage1_hint = (
+                "上一次译文存在假名残留、照抄日文原文或漏用术语表，请完整自然地译为目标语言。"
+                if use_zh
+                else "The previous translation retained kana, echoed Japanese, or missed glossary terms; translate completely and naturally."
+            )
+            stage2_hint = (
+                "严禁输出任何日文平假名或片假名，必须完全翻译为目标语言。"
+                if use_zh
+                else "Never output any Japanese hiragana or katakana; translate completely into the target language."
+            )
+        else:
+            stage1_hint = (
+                "上一次译文存在照抄原文或漏用术语表，请完整自然地译为目标语言。"
+                if use_zh
+                else "The previous translation echoed the source text or missed glossary terms; translate completely and naturally."
+            )
+            stage2_hint = (
+                "严禁照抄原文，必须完整自然地翻译为目标语言。"
+                if use_zh
+                else "Never echo the source text; translate completely into the target language."
+            )
 
         def _repair_one(idx: int) -> None:
             nonlocal repaired_done

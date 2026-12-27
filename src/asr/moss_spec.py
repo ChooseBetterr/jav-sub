@@ -77,8 +77,65 @@ def normalize_japanese_text(text: str) -> str:
     return cleaned
 
 
-def build_moss_prompt(prompt_override: str = "", hotwords: str = "") -> str:
-    base = prompt_override.strip() or os.getenv("ASR_MOSS_PROMPT", "").strip() or DEFAULT_MOSS_PROMPT
+_SOURCE_LANG_LABELS: dict[str, str] = {
+    "ja": "日语",
+    "jp": "日语",
+    "jpn": "日语",
+    "japanese": "日语",
+    "en": "英语",
+    "eng": "英语",
+    "english": "英语",
+    "ru": "俄语",
+    "rus": "俄语",
+    "russian": "俄语",
+    "ko": "韩语",
+    "kor": "韩语",
+    "korean": "韩语",
+    "zh": "中文",
+    "zho": "中文",
+    "chi": "中文",
+    "cmn": "中文",
+    "chinese": "中文",
+    "fr": "法语",
+    "fra": "法语",
+    "fre": "法语",
+    "french": "法语",
+    "de": "德语",
+    "deu": "德语",
+    "ger": "德语",
+    "german": "德语",
+    "es": "西班牙语",
+    "spa": "西班牙语",
+    "spanish": "西班牙语",
+    "pt": "葡萄牙语",
+    "por": "葡萄牙语",
+    "portuguese": "葡萄牙语",
+    "it": "意大利语",
+    "ita": "意大利语",
+    "italian": "意大利语",
+    "th": "泰语",
+    "tha": "泰语",
+    "thai": "泰语",
+    "vi": "越南语",
+    "vie": "越南语",
+    "vietnamese": "越南语",
+}
+
+
+def build_moss_prompt(
+    prompt_override: str = "",
+    hotwords: str = "",
+    source_lang: str = "",
+) -> str:
+    explicit = prompt_override.strip() or os.getenv("ASR_MOSS_PROMPT", "").strip()
+    if explicit:
+        base = explicit
+    else:
+        base = DEFAULT_MOSS_PROMPT
+        raw_lang = source_lang.strip() or os.getenv("ASR_SOURCE_LANG", "").strip()
+        if raw_lang and raw_lang.lower() != "auto":
+            lang_label = _SOURCE_LANG_LABELS.get(raw_lang.lower(), raw_lang)
+            base = f"{base}音频语言为{lang_label}，请保留原语言转写，不要翻译。"
     hw = hotwords.strip() or os.getenv("ASR_MOSS_HOTWORDS", "").strip()
     if hw:
         return f"{base}热词提示：{hw}"

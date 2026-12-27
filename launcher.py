@@ -22,7 +22,7 @@ from core.paths import WorkspaceInstanceLock, default_paths  # noqa: E402
 from core.settings import SettingsManager  # noqa: E402
 
 RESTART_FOR_UPDATE_EXIT_CODE = 42
-CLI_SUBCOMMANDS = frozenset({"run", "doctor", "config"})
+CLI_SUBCOMMANDS = frozenset({"run", "doctor", "config", "jobs", "models", "storage"})
 
 
 def _pick_server_port(preferred: int) -> int:

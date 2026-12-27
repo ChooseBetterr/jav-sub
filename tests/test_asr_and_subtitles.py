@@ -992,3 +992,39 @@ def test_srt_parser_handles_bom_cp932_tags_and_rejects_empty(tmp_path: Path) -> 
     with pytest.raises(AppError) as ei:
         load_srt_file(bad_srt)
     assert ei.value.code == "INVALID_SRT"
+
+
+def test_strip_subtitle_punctuation_and_bilingual_archive_preservation() -> None:
+    from subtitles.ja_style import format_ja_cue, strip_subtitle_punctuation
+    from subtitles.srt import build_srt_and_bilingual_records
+    from subtitles.zh_style import format_target_cue
+
+    # Chinese punctuation, ellipsis, long dashes (--- / ——), brackets/quotes replaced with single spaces.
+    assert strip_subtitle_punctuation("——等等---不要啊？！「真的吗…」") == "等等 不要啊 真的吗"
+    # Preserve decimals, timestamps, percentages, and English contractions.
+    assert strip_subtitle_punctuation("大约 3.5 小时，10:30 开始，完成 50%。") == "大约 3.5 小时 10:30 开始 完成 50%"
+    assert strip_subtitle_punctuation("Don't stop, please! --- Really?") == "Don't stop please Really"
+    # Preserve Japanese single chōonpu `ー` after kana while stripping repeated/standalone `ーーー`.
+    assert strip_subtitle_punctuation("「先輩、ラーメン食べる？ーーー」") == "先輩 ラーメン食べる"
+    # Preserve 2-speaker newline while stripping leading dashes.
+    assert format_ja_cue("— 行こう！\n— 待って！", strip_punctuation=True) == "行こう\n待って"
+    assert format_target_cue("— 走吧！\n— 等等！", target_lang="简体中文", strip_punctuation=True) == "走吧\n等等"
+    assert format_target_cue("Hello, world! --- Don't go.", target_lang="English", strip_punctuation=True) == "Hello world Don't go"
+
+    cues = [
+        {"id": 0, "start": 0.5, "end": 2.0, "speaker": "S01", "text": "「先輩、ラーメン食べる？」"},
+        {"id": 1, "start": 2.5, "end": 3.5, "speaker": "S01", "text": "……"},
+    ]
+    translations = ["——学长，吃拉面吗？---", "……"]
+    srt_off, _ = build_srt_and_bilingual_records(cues, translations, mode="bilingual", strip_punctuation=False)
+    assert "？" in srt_off and "---" in srt_off
+
+    srt_on, recs_on = build_srt_and_bilingual_records(cues, translations, mode="bilingual", strip_punctuation=True)
+    assert "先輩 ラーメン食べる" in srt_on
+    assert "学长 吃拉面吗" in srt_on
+    assert "---" not in srt_on and "？" not in srt_on and "……" not in srt_on
+    # Pure-punctuation cue is cleanly skipped from SRT, while raw archive text stays intact.
+    assert recs_on[0]["ja"] == "「先輩、ラーメン食べる？」"
+    assert recs_on[0]["translation"] == "——学长，吃拉面吗？---"
+    assert recs_on[0]["exported"] is True
+    assert recs_on[1]["exported"] is False

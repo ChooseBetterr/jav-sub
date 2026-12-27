@@ -19,6 +19,7 @@ from core.errors import AppError, FatalCudaError, JobCancelledError, format_exit
 from core.gpu import (
     GpuCoordinator,
     GpuDeviceInfo,
+    allow_all_vulkan_discrete_devices,
     ggml_device_to_gpu_info,
     resolve_gpu_backend_preference,
     terminate_process_tree,
@@ -78,7 +79,7 @@ def _resolve_live_vulkan_gpu(server_exe: Path, snapshot: ConfigSnapshot) -> GpuD
         raise FatalCudaError(
             f"本地 Vulkan 推理运行库缺少必要的 ggml 共享库（{rt_dir}），无法完成独立显卡验证（已禁用 CPU 回退），请重新准备运行库。"
         )
-    allow_non_amd = resolve_gpu_backend_preference(snapshot) == "vulkan"
+    allow_non_amd = allow_all_vulkan_discrete_devices(snapshot)
     discrete_devs, _primary_dev = probe_ggml_discrete_gpus(
         rt_dir,
         backend="vulkan",
@@ -86,7 +87,7 @@ def _resolve_live_vulkan_gpu(server_exe: Path, snapshot: ConfigSnapshot) -> GpuD
     )
     if not discrete_devs:
         raise FatalCudaError(
-            "未检测到可用的 AMD Vulkan 独立显卡（已禁用核显与 CPU 回退），请检查显卡与驱动。"
+            "未检测到可用的 Vulkan 独立显卡（已禁用核显与 CPU 回退），请检查显卡与驱动。"
         )
     return ggml_device_to_gpu_info(discrete_devs[0], index=0)
 
@@ -238,10 +239,14 @@ class LlamaServerManager:
             cmd.extend(spec.server_args)
         if live_vk_gpu is not None and live_vk_gpu.runtime_name:
             cmd.extend(["-dev", live_vk_gpu.runtime_name])
+        elif not is_vulkan and plan.gpu_index > 0:
+            cmd.extend(["-dev", f"CUDA{plan.gpu_index}"])
 
         env = dict(os.environ)
         env["LLAMA_ARG_FIT"] = "off"
         env["PATH"] = str(server_exe.parent) + os.pathsep + env.get("PATH", "")
+        if not is_vulkan and plan.gpu_index > 0:
+            env["CUDA_DEVICE_ORDER"] = "PCI_BUS_ID"
 
         if on_status is not None:
             on_status("正在加载本地翻译模型，请稍候...")

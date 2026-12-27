@@ -80,6 +80,7 @@ class SettingsUpdateBody(BaseModel):
     TRANSLATION_TERM_FEMALE: str | None = None
     TRANSLATION_CUSTOM_GLOSSARY: str | None = None
     SUBTITLE_FILTER_VOCALISATIONS: bool | None = None
+    SUBTITLE_STRIP_PUNCTUATION: bool | None = None
     PROXY_ENABLED: bool | None = None
     PROXY_PROTOCOL: str | None = None
     PROXY_HOST: str | None = None
@@ -231,6 +232,7 @@ def create_app(
             "term_female": snap.term_female,
             "custom_glossary": snap.glossary,
             "filter_vocalisations": snap.filter_vocalisations,
+            "strip_punctuation": snap.strip_punctuation,
             "proxy_enabled": bool(host and port),
             "proxy_protocol": snap.get("PROXY_PROTOCOL", "http"),
             "proxy_host": host,
@@ -279,6 +281,8 @@ def create_app(
                 updates[key] = cleaned
         if body.SUBTITLE_FILTER_VOCALISATIONS is not None:
             updates["SUBTITLE_FILTER_VOCALISATIONS"] = "1" if body.SUBTITLE_FILTER_VOCALISATIONS else "0"
+        if body.SUBTITLE_STRIP_PUNCTUATION is not None:
+            updates["SUBTITLE_STRIP_PUNCTUATION"] = "1" if body.SUBTITLE_STRIP_PUNCTUATION else "0"
 
         if body.PROXY_ENABLED is False:
             updates["PROXY_HOST"] = ""

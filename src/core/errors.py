@@ -127,7 +127,7 @@ def classify_job_error(exc: BaseException) -> tuple[str, str]:
         if "out of memory" in lower or "outofdevicememory" in lower or "显存不足" in lower or "status=-2" in lower:
             return (
                 "OUT_OF_MEMORY",
-                "显卡显存不足，请关闭其他占用显存的程序后重试（语音识别需 ≥ 4 GB 物理显存，本地翻译推荐 ≥ 8 GB 显存）。",
+                "显卡显存不足，请关闭其他占用显存的程序后重试（需 ≥ 8 GB 显存）。",
             )
         return (
             "CUDA_ERROR",

@@ -113,11 +113,12 @@ SETTINGS_SPECS: tuple[SettingSpec, ...] = (
         minimum=5.0,
         maximum=7200.0,
     ),
+    SettingSpec("ASR_SOURCE_LANG", "text", ""),
     SettingSpec("ASR_MOSS_PROMPT", "text", ""),
     SettingSpec("ASR_MOSS_HOTWORDS", "text", ""),
     SettingSpec("ASR_MAX_NEW_TOKENS", "opt_int", "", minimum=64, maximum=65536),
     SettingSpec("ASR_CHUNK_MIN_PAUSE_S", "float", "0.6", minimum=0.0, maximum=30.0),
-    SettingSpec("ASR_MIN_PHYSICAL_VRAM_MB", "int", "4096", minimum=1024, maximum=131072),
+    SettingSpec("ASR_MIN_PHYSICAL_VRAM_MB", "int", "7168", minimum=1024, maximum=131072),
     SettingSpec("ASR_STAGE_WORKER_MAX_IDLE_S", "float", "300.0", minimum=0.0, maximum=86400.0),
     SettingSpec("ASR_RESULT_CACHE_ENABLED", "bool", "1"),
     # Subtitle planning & timing
@@ -126,6 +127,7 @@ SETTINGS_SPECS: tuple[SettingSpec, ...] = (
     SettingSpec("MIN_SUBTITLE_DURATION", "float", "0.6", minimum=0.1, maximum=5.0),
     SettingSpec("SUBTITLE_LINGER_S", "float", "0.35", minimum=0.0, maximum=3.0),
     SettingSpec("SUBTITLE_FILTER_VOCALISATIONS", "bool", "0", ui_writable=True),
+    SettingSpec("SUBTITLE_STRIP_PUNCTUATION", "bool", "0", ui_writable=True),
     # Translation settings
     SettingSpec(
         "TRANSLATION_BACKEND",
@@ -204,6 +206,16 @@ DEFAULT_SETTINGS: dict[str, str] = {spec.key: spec.default for spec in SETTINGS_
 UI_WRITABLE_KEYS: frozenset[str] = frozenset(
     spec.key for spec in SETTINGS_SPECS if spec.ui_writable
 )
+
+
+_DEFAULT_JA_SOURCE_TOKENS: frozenset[str] = frozenset(
+    {"", "ja", "jp", "jpn", "japanese", "日语", "日語", "日文", "日本語"}
+)
+
+
+def is_default_japanese_source(source_lang: str) -> bool:
+    """Return True when source language is empty (default) or explicitly Japanese."""
+    return str(source_lang or "").strip().lower() in _DEFAULT_JA_SOURCE_TOKENS
 
 
 def mask_secret(value: str) -> str:
@@ -381,6 +393,10 @@ class ConfigSnapshot:
         return str(self.get("TARGET_LANG", "简体中文")).strip() or "简体中文"
 
     @property
+    def asr_source_lang(self) -> str:
+        return str(self.get("ASR_SOURCE_LANG", "")).strip()
+
+    @property
     def translation_style(self) -> str:
         return str(self.get("TRANSLATION_STYLE", ""))
 
@@ -399,6 +415,10 @@ class ConfigSnapshot:
     @property
     def filter_vocalisations(self) -> bool:
         return bool(self.get("SUBTITLE_FILTER_VOCALISATIONS", False))
+
+    @property
+    def strip_punctuation(self) -> bool:
+        return bool(self.get("SUBTITLE_STRIP_PUNCTUATION", False))
 
     def with_overrides(self, **overrides: Any) -> ConfigSnapshot:
         merged_raw = dict(self._raw)
@@ -488,6 +508,27 @@ def evaluate_settings(raw_values: dict[str, str]) -> tuple[dict[str, Any], tuple
     return resolved, tuple(issues)
 
 
+def settings_schema_list() -> list[dict[str, Any]]:
+    """Return machine-readable metadata for all supported configuration keys."""
+    items: list[dict[str, Any]] = []
+    for spec in SETTINGS_SPECS:
+        entry: dict[str, Any] = {
+            "key": spec.key,
+            "kind": spec.kind,
+            "default": "" if spec.secret else spec.default,
+            "ui_writable": spec.ui_writable,
+            "secret": spec.secret,
+        }
+        if spec.choices:
+            entry["choices"] = list(spec.choices)
+        if spec.minimum is not None:
+            entry["minimum"] = spec.minimum
+        if spec.maximum is not None:
+            entry["maximum"] = spec.maximum
+        items.append(entry)
+    return items
+
+
 class SettingsManager:
     """Thread-safe owner of ``config/config.json`` and process proxy environment."""
 
@@ -560,6 +601,25 @@ class SettingsManager:
                     str_val = normalize_base_url(str_val)
                 next_disk[key] = str_val
 
+            write_json_atomic(self.paths.config_file, next_disk)
+            return self.reload()
+
+    def reset(self, keys: list[str]) -> ConfigSnapshot:
+        """Remove specified keys from `config/config.json` so they revert to built-in defaults."""
+        with self._lock:
+            current_disk, err = self._read_config_file()
+            if err:
+                raise ValueError(
+                    f"配置文件 config/config.json 格式损坏，已拒绝覆盖保存：{err}"
+                )
+            next_disk = {k: v for k, v in current_disk.items() if k in SPEC_BY_KEY}
+            for raw_key in keys:
+                key = str(raw_key or "").strip()
+                if not _KEY_RE.match(key):
+                    raise ValueError(f"非法配置项名称：{key!r}")
+                if key not in SPEC_BY_KEY:
+                    raise ValueError(f"未知配置项：{key!r}")
+                next_disk.pop(key, None)
             write_json_atomic(self.paths.config_file, next_disk)
             return self.reload()
 

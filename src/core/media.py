@@ -6,6 +6,7 @@ import hashlib
 import json
 import logging
 import os
+import re
 import shutil
 import subprocess
 import threading
@@ -20,6 +21,7 @@ import numpy as np
 from core.errors import AppError, JobCancelledError
 from core.gpu import terminate_process_tree
 from core.paths import WorkspacePaths, default_paths, no_window_kwargs as _no_window_kwargs, replace_atomically
+from core.settings import is_default_japanese_source
 
 logger = logging.getLogger(__name__)
 
@@ -42,6 +44,20 @@ _COMMENTARY_KEYWORDS: tuple[str, ...] = (
     "导评",
 )
 _JAPANESE_TITLE_KEYWORDS: tuple[str, ...] = ("日本語", "日语", "日語", "japanese", "jpn")
+_AUDIO_LANG_ALIASES: tuple[tuple[frozenset[str], tuple[str, ...]], ...] = (
+    (_JAPANESE_LANG_TAGS, _JAPANESE_TITLE_KEYWORDS),
+    (frozenset({"en", "eng", "english", "英语", "英語", "英文"}), ("english", "eng", "英语", "英語", "英文")),
+    (frozenset({"ru", "rus", "russian", "俄语", "俄語", "俄文", "русский"}), ("russian", "rus", "俄语", "俄語", "俄文", "русск")),
+    (frozenset({"ko", "kor", "korean", "韩语", "韓語", "韩文", "한국어"}), ("korean", "kor", "韩语", "韓語", "한국어")),
+    (frozenset({"zh", "zho", "chi", "cmn", "chinese", "中文", "汉语", "漢語", "国语", "國語", "普通话"}), ("chinese", "mandarin", "中文", "国语", "國語", "普通话")),
+    (frozenset({"fr", "fra", "fre", "french", "法语", "法語", "français"}), ("french", "fra", "法语", "法語", "français")),
+    (frozenset({"de", "deu", "ger", "german", "德语", "德語", "deutsch"}), ("german", "deu", "德语", "德語", "deutsch")),
+    (frozenset({"es", "spa", "spanish", "西班牙语", "西班牙語", "español"}), ("spanish", "spa", "西班牙语", "español")),
+    (frozenset({"pt", "por", "portuguese", "葡萄牙语", "葡萄牙語"}), ("portuguese", "por", "葡萄牙语")),
+    (frozenset({"it", "ita", "italian", "意大利语", "義大利語"}), ("italian", "ita", "意大利语")),
+    (frozenset({"th", "tha", "thai", "泰语", "泰語"}), ("thai", "tha", "泰语")),
+    (frozenset({"vi", "vie", "vietnamese", "越南语", "越南語"}), ("vietnamese", "vie", "越南语")),
+)
 
 
 @dataclass(frozen=True)
@@ -201,27 +217,62 @@ def _is_commentary_stream(stream: AudioStreamInfo) -> bool:
     return any(kw in title_l for kw in _COMMENTARY_KEYWORDS)
 
 
+def _title_contains_keyword(title_lower: str, kw: str) -> bool:
+    if not kw:
+        return False
+    if kw.isascii():
+        return re.search(rf"(?<![a-z0-9]){re.escape(kw)}(?![a-z0-9])", title_lower) is not None
+    return kw in title_lower
+
+
 def _is_japanese_stream(stream: AudioStreamInfo) -> bool:
     lang = stream.language.strip().lower()
     if lang in _JAPANESE_LANG_TAGS or lang.startswith("ja-"):
         return True
     title_l = stream.title.lower()
-    return any(kw in title_l for kw in _JAPANESE_TITLE_KEYWORDS)
+    return any(_title_contains_keyword(title_l, kw) for kw in _JAPANESE_TITLE_KEYWORDS)
 
 
-def select_preferred_japanese_audio_stream(
+def _stream_matches_language(stream: AudioStreamInfo, preferred_lang: str) -> bool:
+    raw = str(preferred_lang or "").strip().lower()
+    if not raw or raw == "auto":
+        return False
+    if is_default_japanese_source(raw):
+        return _is_japanese_stream(stream)
+    stream_lang = stream.language.strip().lower()
+    title_l = stream.title.lower()
+    for tags, title_kws in _AUDIO_LANG_ALIASES:
+        if raw in tags or any(raw.startswith(f"{t}-") for t in tags if len(t) == 2):
+            if stream_lang in tags or any(stream_lang.startswith(f"{t}-") for t in tags if len(t) == 2):
+                return True
+            return any(_title_contains_keyword(title_l, kw) for kw in title_kws)
+    if stream_lang and (stream_lang == raw or stream_lang.startswith(f"{raw}-")):
+        return True
+    return _title_contains_keyword(title_l, raw)
+
+
+def select_preferred_audio_stream(
     streams: list[AudioStreamInfo] | tuple[AudioStreamInfo, ...],
+    *,
+    preferred_lang: str = "",
 ) -> AudioStreamInfo | None:
-    """Pick the best Japanese non-commentary audio track when multiple tracks exist."""
+    """Pick the best non-commentary audio track matching `preferred_lang` (defaulting to Japanese)."""
     if not streams:
         return None
     if len(streams) == 1:
         return streams[0]
 
-    ja_main = [s for s in streams if _is_japanese_stream(s) and not _is_commentary_stream(s)]
-    if ja_main:
-        ja_main.sort(key=lambda s: (0 if s.is_default else 1, s.audio_ordinal))
-        return ja_main[0]
+    pref = str(preferred_lang or "").strip()
+    if pref.lower() != "auto":
+        effective_lang = pref or "ja"
+        matched = [
+            s
+            for s in streams
+            if _stream_matches_language(s, effective_lang) and not _is_commentary_stream(s)
+        ]
+        if matched:
+            matched.sort(key=lambda s: (0 if s.is_default else 1, s.audio_ordinal))
+            return matched[0]
 
     defaults = [s for s in streams if s.is_default and not _is_commentary_stream(s)]
     if defaults:
@@ -234,11 +285,19 @@ def select_preferred_japanese_audio_stream(
     return streams[0]
 
 
+def select_preferred_japanese_audio_stream(
+    streams: list[AudioStreamInfo] | tuple[AudioStreamInfo, ...],
+) -> AudioStreamInfo | None:
+    """Pick the best Japanese non-commentary audio track when multiple tracks exist."""
+    return select_preferred_audio_stream(streams, preferred_lang="ja")
+
+
 def probe_media_info(
     video_path: Path,
     *,
     paths: WorkspacePaths | None = None,
     timeout_s: float = 60.0,
+    preferred_lang: str = "",
     cancel_event: threading.Event | None = None,
 ) -> MediaProbeInfo:
     """Probe media duration and audio stream metadata in a single ffprobe call."""
@@ -297,7 +356,7 @@ def probe_media_info(
         audio_ord += 1
 
     stream_tuple = tuple(streams)
-    selected = select_preferred_japanese_audio_stream(stream_tuple)
+    selected = select_preferred_audio_stream(stream_tuple, preferred_lang=preferred_lang)
     return MediaProbeInfo(duration_s=duration, audio_streams=stream_tuple, selected_audio=selected)
 
 

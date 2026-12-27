@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import Any
 
 from core.paths import write_json_atomic
+from core.settings import is_default_japanese_source
 from llm.prompt import (
     LOCAL_PROMPT_VERSION,
     PROMPT_VERSION,
@@ -31,6 +32,7 @@ def build_film_cache_key(
     style: str = "",
     term_male: str = "",
     term_female: str = "",
+    source_lang: str = "",
 ) -> str:
     cue_digest = hashlib.blake2b(
         json.dumps(
@@ -48,6 +50,7 @@ def build_film_cache_key(
         digest_size=16,
     )
     eff_lang = target_lang.strip()
+    ja_source = is_default_japanese_source(source_lang)
     zh_target = is_chinese_target(eff_lang)
     meta = {
         "schema": LLM_CACHE_SCHEMA,
@@ -58,10 +61,12 @@ def build_film_cache_key(
         "model": model_id,
         "target_lang": eff_lang,
         "style": normalize_style_text(style),
-        "term_male": normalize_term_text(term_male) if zh_target else "",
-        "term_female": normalize_term_text(term_female) if zh_target else "",
+        "term_male": normalize_term_text(term_male) if (zh_target and ja_source) else "",
+        "term_female": normalize_term_text(term_female) if (zh_target and ja_source) else "",
         "glossary": normalize_glossary_text(glossary),
     }
+    if not ja_source:
+        meta["source_lang"] = str(source_lang or "").strip()
     return hashlib.blake2b(
         json.dumps(meta, sort_keys=True, ensure_ascii=False).encode("utf-8"),
         digest_size=16,

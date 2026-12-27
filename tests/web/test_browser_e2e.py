@@ -448,6 +448,23 @@ def test_browser_e2e_interactive_clicks_sse_and_updater(
                     assert await _eval("document.getElementById('filter-vocalisations').checked") is False
                     assert await _eval("document.getElementById('translation-summary-tag').textContent") == "本地 · 繁中"
 
+                    # Verify strip-punctuation switch defaults OFF, persists immediately, and updates summary tag.
+                    assert await _eval("document.getElementById('strip-punctuation').checked") is False
+                    await _eval("document.getElementById('strip-punctuation').click()")
+                    for _ in range(40):
+                        if await _eval("(async () => (await (await fetch('/api/settings')).json()).strip_punctuation)()") is True:
+                            break
+                        await asyncio.sleep(0.05)
+                    assert await _eval("(async () => (await (await fetch('/api/settings')).json()).strip_punctuation)()") is True
+                    assert await _eval("document.getElementById('translation-summary-tag').textContent") == "本地 · 繁中 · 去标点"
+                    await _eval("document.getElementById('strip-punctuation').click()")
+                    for _ in range(40):
+                        if await _eval("(async () => (await (await fetch('/api/settings')).json()).strip_punctuation)()") is False:
+                            break
+                        await asyncio.sleep(0.05)
+                    assert await _eval("(async () => (await (await fetch('/api/settings')).json()).strip_punctuation)()") is False
+                    assert await _eval("document.getElementById('translation-summary-tag').textContent") == "本地 · 繁中"
+
                     t0 = await _eval("document.documentElement.dataset.theme || 'light'")
                     await _eval("document.getElementById('btn-theme-toggle').click()")
                     t1 = await _eval("document.documentElement.dataset.theme || 'light'")

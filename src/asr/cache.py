@@ -52,6 +52,9 @@ def compute_asr_signature(
         "rec_min": snapshot.get("ASR_MOSS_RECENT_REPEAT_MIN_COUNT"),
         "rec_pen": snapshot.get("ASR_MOSS_RECENT_REPEAT_PENALTY"),
     }
+    source_lang = snapshot.asr_source_lang
+    if source_lang:
+        payload["source_lang"] = source_lang
     encoded = json.dumps(payload, sort_keys=True, ensure_ascii=False).encode("utf-8")
     return hashlib.blake2b(encoded, digest_size=12).hexdigest()
 

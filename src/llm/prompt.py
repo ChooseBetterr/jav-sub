@@ -7,6 +7,7 @@ import re
 from dataclasses import dataclass
 from typing import Any
 
+from core.settings import is_default_japanese_source
 from subtitles.zh_style import is_chinese_target
 
 PROMPT_VERSION = "v4.1"
@@ -77,6 +78,30 @@ _SYSTEM_PROMPT_FULL = (
 )
 
 
+_SYSTEM_PROMPT_MULTILINGUAL = (
+    "你是专业{source_role}字幕译者，目标语言是{target_lang}。\n"
+    "优先级：原文含义完整准确 > 用户词汇表 > 原句语气与口吻 > 简洁和显示格式。\n"
+    "保留否定、条件、程度、时间、数量以及谁对谁做什么；不为了缩短字幕省略关键信息。"
+    "上下文只用于消歧与衔接，不补写原文没有的人物、动作、关系或确定性，不替 ASR 猜改原文。\n"
+    "{tone_rule}\n"
+    "你会收到聚焦上下文和本次 requested_ids。只输出 requested_ids 对应译文。\n"
+    "要求：\n"
+    "1. 使用自然口语。简洁以不丢信息为前提；标点、全半角与两行布局由后续排版统一，不要为满足格式删词。\n"
+    "2. 保留疑问、请求、命令和陈述的区别，忠实传达原文说话人语气。\n"
+    "3. 真实重复可以用自然口语表达其强调、催促或犹豫；只在有依据判断为机器循环时概括，不增加原文没有的重复。\n"
+    "4. 专有名词与人名遵循用户词汇表或常见惯用译法，没有依据时保留原名，不虚构。\n"
+    "5. 相同短句在不同语境下可以有不同译法；已有译文是参考，不是必须照抄的词汇表。\n"
+    "6. 字幕单元已按原文确定，逐条翻译；semantic_units 只用于理解相邻分句的完整语义。"
+    "每个 requested id 返回一条，只表达本单元的原文，不把别条内容搬进来，不改时间轴。\n"
+    "7. 带 cont_prev / cont_next 的条目是长句在原文阶段按分句切分后的相邻单元："
+    "cont_prev 表示它接着上一条没说完的话，cont_next 表示这句话在下一条继续。"
+    "这类片段按上下文译成能前后衔接的半句，各自都不要补成完整句子，也不要在片段结尾加收句的标点。\n"
+    "8. 若某条以 `— ` 包含两行同时说话的对白，译文同样保留两行 `— ` 对白结构。\n"
+    "9. 只输出合法 JSON，不要 Markdown、不要解释、不要额外字段；思考过程不要写进最终 content。"
+    '最终 content 必须是完整 JSON 对象，形如 {{"translations":[{{"id":0,"text":"..."}}]}}，条数严格匹配本次任务，且不能为空。'
+)
+
+
 class FormatRetryError(RuntimeError):
     """Raised when an LLM reply is malformed JSON or violates requested IDs."""
 
@@ -133,13 +158,14 @@ def resolve_glossary_entries(
     target_lang: str,
     term_male: str = "",
     term_female: str = "",
+    source_lang: str = "",
 ) -> list[GlossaryEntry]:
     """Combine explicit user glossary entries with optional Chinese default body-term roots.
 
     Explicit user entries always come first and override matching auto-expanded roots.
     """
     entries = parse_glossary(custom_glossary)
-    if not is_chinese_target(target_lang):
+    if not is_chinese_target(target_lang) or not is_default_japanese_source(source_lang):
         return entries
 
     seen = {e.source for e in entries}
@@ -271,18 +297,30 @@ def build_system_prompt(
     style: str = "",
     term_male: str = "",
     term_female: str = "",
+    source_lang: str = "",
 ) -> str:
     eff_lang = (target_lang or "简体中文").strip() or "简体中文"
     has_style = bool(normalize_style_text(style))
     tone_rule = _FULL_TONE_STYLED if has_style else _FULL_TONE_DEFAULT
-    prompt = _SYSTEM_PROMPT_FULL.format(target_lang=eff_lang, tone_rule=tone_rule)
-    if is_chinese_target(eff_lang):
-        prompt += _build_default_terms_note(term_male, term_female)
+    ja_source = is_default_japanese_source(source_lang)
+    if ja_source:
+        prompt = _SYSTEM_PROMPT_FULL.format(target_lang=eff_lang, tone_rule=tone_rule)
+        if is_chinese_target(eff_lang):
+            prompt += _build_default_terms_note(term_male, term_female)
+    else:
+        raw_src = str(source_lang or "").strip()
+        source_role = "影视" if raw_src.lower() == "auto" else raw_src
+        prompt = _SYSTEM_PROMPT_MULTILINGUAL.format(
+            source_role=source_role,
+            target_lang=eff_lang,
+            tone_rule=tone_rule,
+        )
     resolved = resolve_glossary_entries(
         glossary,
         target_lang=eff_lang,
         term_male=term_male,
         term_female=term_female,
+        source_lang=source_lang,
     )
     norm_glossary = format_glossary_entries(resolved)
     if norm_glossary:
@@ -299,6 +337,7 @@ def build_batch_messages(
     style: str = "",
     term_male: str = "",
     term_female: str = "",
+    source_lang: str = "",
     full_prefix_json: str | None = None,
     focus_radius: int = 4,
     focus_context_chars: int = 2400,
@@ -312,6 +351,7 @@ def build_batch_messages(
         style=norm_style,
         term_male=term_male,
         term_female=term_female,
+        source_lang=source_lang,
     )
     ids_json = json.dumps([int(i) for i in requested_ids], ensure_ascii=False)
     focus_data = source_context.focus(

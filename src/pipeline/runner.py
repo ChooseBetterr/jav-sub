@@ -109,6 +109,7 @@ class PipelineRunner:
         cancel_event: threading.Event | None = None,
         claimed_job: dict[str, Any] | None = None,
         is_pause_requested: Any | None = None,
+        snapshot_overrides: dict[str, Any] | None = None,
     ) -> JobRunResult | None:
         job = claimed_job if claimed_job is not None else self.store.start_run(job_id)
         if job is None:
@@ -132,11 +133,13 @@ class PipelineRunner:
                 protected.add(str(video_path.expanduser().resolve()).lower())
             return protected
 
-        snapshot: ConfigSnapshot = self.settings.current().with_overrides(
+        merged_overrides: dict[str, Any] = dict(snapshot_overrides or {})
+        merged_overrides.update(
             TRANSLATION_BACKEND=job["backend"],
             TARGET_LANG=job["target_lang"],
             TRANSLATION_MAX_WORKERS=job["max_workers"],
         )
+        snapshot: ConfigSnapshot = self.settings.current().with_overrides(**merged_overrides)
 
         run_log_enabled = bool(snapshot.get("RUN_LOG_ENABLED", True))
         run_log_path = (
@@ -217,6 +220,7 @@ class PipelineRunner:
                             on_exists=on_exists,
                             protected_norms=_protected_input_norms(),
                             reserved_output_norms=self.store.active_output_srt_norms(exclude_job_id=job_id),
+                            forbidden_dir=self.paths.outputs_dir,
                         )
                     except AppError as exc:
                         if exc.code not in ("TARGET_EXISTS", "EXPORT_FAILED"):
@@ -292,8 +296,14 @@ class PipelineRunner:
                     publish_meta["video_duration_s"] = orig_meta["video_duration_s"]
                 if isinstance(orig_meta.get("asr_degraded_ranges"), list) and orig_meta["asr_degraded_ranges"]:
                     publish_meta["asr_degraded_ranges"] = orig_meta["asr_degraded_ranges"]
+                orig_source_lang = str(orig_meta.get("source_lang") or "").strip()
+                explicit_source_override = bool(
+                    snapshot_overrides and "ASR_SOURCE_LANG" in snapshot_overrides
+                )
+                if not explicit_source_override:
+                    snapshot = snapshot.with_overrides(ASR_SOURCE_LANG=orig_source_lang)
                 publish_meta["source_generation_dir"] = source_gen_str
-                _log(f"已从历史归档读取 {len(cues)} 条日文原文，准备按当前设置重新翻译")
+                _log(f"已从历史归档读取 {len(cues)} 条原文，准备按当前设置重新翻译")
             elif job_kind == "srt":
                 if skip_translation:
                     raise AppError("INVALID_MODE", "导入日文 SRT 仅支持翻译输出（译文或双语模式）。")
@@ -317,6 +327,7 @@ class PipelineRunner:
                     video_path,
                     paths=self.paths,
                     timeout_s=probe_timeout_s,
+                    preferred_lang=snapshot.asr_source_lang,
                     cancel_event=cancel_event,
                 )
                 duration_s = media_info.duration_s
@@ -424,6 +435,8 @@ class PipelineRunner:
             if log_handler is not None:
                 log_handler.flush()
 
+            publish_meta["source_lang"] = snapshot.asr_source_lang or "ja"
+
             published = publish_job_outputs(
                 self.paths,
                 job_id=job_id,
@@ -439,6 +452,8 @@ class PipelineRunner:
                 on_exists=on_exists,
                 protected_norms=_protected_input_norms(),
                 reserved_output_norms=self.store.active_output_srt_norms(exclude_job_id=job_id),
+                strip_punctuation=snapshot.strip_punctuation,
+                source_lang=snapshot.asr_source_lang,
             )
 
             elapsed = round(time.perf_counter() - started_t, 2)

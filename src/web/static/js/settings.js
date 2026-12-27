@@ -215,6 +215,7 @@ export function initSettingsController() {
   const translationSummaryTag = byId('translation-summary-tag');
   const modeSel = byId('r-mode');
   const filterVocCheckbox = byId('filter-vocalisations');
+  const stripPunctCheckbox = byId('strip-punctuation');
 
   const proxyEnabled = byId('proxy-enabled');
   const proxyProto = byId('proxy-protocol');
@@ -228,6 +229,7 @@ export function initSettingsController() {
   let dirtyFields = new Set();
   let testingProxy = false;
   let savingFilterVoc = false;
+  let savingStripPunct = false;
   let tuneAutoOpened = false;
 
   function syncBackendVisibility() {
@@ -246,17 +248,20 @@ export function initSettingsController() {
   function syncTranslationSummary() {
     if (!translationSummaryTag) return;
     const filterOn = Boolean(filterVocCheckbox && filterVocCheckbox.checked);
+    const stripOn = Boolean(stripPunctCheckbox && stripPunctCheckbox.checked);
+    const flags = [];
+    if (filterOn) flags.push('过滤');
+    if (stripOn) flags.push('去标点');
+    const suffix = flags.length ? ` · ${flags.join(' · ')}` : '';
     if (modeSel && modeSel.value === 'ja_only') {
-      translationSummaryTag.textContent = filterOn ? '仅日文 · 过滤' : '仅日文 · 已跳过';
-      translationSummaryTag.dataset.on = filterOn ? 'on' : 'off';
+      translationSummaryTag.textContent = flags.length ? `仅日文${suffix}` : '仅日文 · 已跳过';
+      translationSummaryTag.dataset.on = flags.length ? 'on' : 'off';
       return;
     }
     const engineLabel = backendSel.value === 'openai' ? 'API' : '本地';
     const langMap = { '简体中文': '简中', '繁體中文': '繁中', English: 'EN' };
     const langShort = langMap[targetLangSel.value] || targetLangSel.value || '简中';
-    translationSummaryTag.textContent = filterOn
-      ? `${engineLabel} · ${langShort} · 过滤`
-      : `${engineLabel} · ${langShort}`;
+    translationSummaryTag.textContent = `${engineLabel} · ${langShort}${suffix}`;
     translationSummaryTag.dataset.on = 'on';
   }
 
@@ -398,6 +403,33 @@ export function initSettingsController() {
     }
   });
 
+  if (stripPunctCheckbox) {
+    stripPunctCheckbox.addEventListener('change', async () => {
+      const nextVal = Boolean(stripPunctCheckbox.checked);
+      savingStripPunct = true;
+      stripPunctCheckbox.disabled = true;
+      try {
+        const { data } = await requestJson('/api/settings', {
+          method: 'POST',
+          body: { SUBTITLE_STRIP_PUNCTUATION: nextVal },
+        });
+        stripPunctCheckbox.checked = Boolean(data.strip_punctuation);
+        syncTranslationSummary();
+        showToast(
+          stripPunctCheckbox.checked ? '已开启去除标点符号' : '已关闭去除标点符号',
+          'ok'
+        );
+      } catch (err) {
+        stripPunctCheckbox.checked = !nextVal;
+        syncTranslationSummary();
+        showToast(err.message, 'error');
+      } finally {
+        savingStripPunct = false;
+        stripPunctCheckbox.disabled = false;
+      }
+    });
+  }
+
   btnShowKey.addEventListener('click', () => {
     apiKeyInput.type = apiKeyInput.type === 'password' ? 'text' : 'password';
   });
@@ -525,6 +557,9 @@ export function initSettingsController() {
 
     if (!savingFilterVoc) {
       filterVocCheckbox.checked = Boolean(data.filter_vocalisations);
+    }
+    if (stripPunctCheckbox && !savingStripPunct) {
+      stripPunctCheckbox.checked = Boolean(data.strip_punctuation);
     }
 
     if (!testingProxy) {

@@ -16,7 +16,7 @@
 .\jav-sub-cli.cmd --doctor
 ```
 
-自检会检查程序文件、FFmpeg、可用独立显卡（NVIDIA CUDA / AMD Vulkan）、推理运行库与 Python 依赖，缺少依赖时自动补装。若提示程序文件不完整，按 [升级与模型更新](../README.md#升级与模型更新) 将同版本压缩包重新覆盖一次即可。
+自检会检查程序文件、FFmpeg、可用独立显卡（NVIDIA CUDA / AMD·Intel Vulkan）、推理运行库与 Python 依赖，缺少依赖时自动补装。若提示程序文件不完整，按 [升级与模型更新](../README.md#升级与模型更新) 将同版本压缩包重新覆盖一次即可。
 
 启动器常用参数：
 
@@ -88,9 +88,9 @@ API 翻译与本地翻译均按批处理，遇到空译文、原文回显、假�
 
 默认使用本地翻译后端（`TRANSLATION_BACKEND=llamacpp`，搭配 `Hy-MT3-7B Q4`）：
 
-- **共享推理运行库**：MOSS 语音识别与本地翻译共用 `./models/runtime/llama-cpp/` 下的官方 Windows x64 `llama.cpp`（`b12977`）运行库；缺失时按显卡自动下载——NVIDIA 显卡使用 CUDA 13.5 及配套 `cudart` DLL（约 630 MB），AMD 显卡使用 Vulkan 运行库（约 37 MB）。
+- **共享推理运行库**：MOSS 语音识别与本地翻译共用 `./models/runtime/llama-cpp/` 下的官方 Windows x64 `llama.cpp`（`b12977`）运行库；缺失时按显卡自动下载——NVIDIA 显卡使用 CUDA 13.5 及配套 `cudart` DLL（约 630 MB），AMD 与 Intel Arc 显卡使用 Vulkan 运行库（约 37 MB）。
 - **自适应显存**：首次本地翻译自动下载 `Hy-MT3-7B-Q4_K_M.gguf`（约 4.8 GB）。`LLAMACPP_CTX_SIZE` 与 `LLAMACPP_PARALLEL` 默认为 `auto`，启动时按模型 GGUF 几何参数与空闲显存自动推算并发槽数（每槽默认 `2048` 上下文、单句模式为 `1024`，8 GB 显卡常用 `4–5` 槽，12 GB+ 自动扩展至上限 `8` 槽），也可在 `config/config.json` 填写整数覆盖。
-- **后端选择与离线覆盖**：`GPU_BACKEND` 默认为 `auto`（优先使用 NVIDIA CUDA，未检测到 NVIDIA 显卡时自动使用 AMD Vulkan），必要时可在 `config/config.json` 中手动设为 `cuda` 或 `vulkan`。如需手动提供运行库或权重，可将对应后端的官方 Windows x64 运行库解压到 `./models/runtime/llama-cpp/`（或在 `config/config.json` 设置 `LLAMACPP_SERVER_PATH`），并通过 `LLAMACPP_GGUF_PATH`（或 `LLAMACPP_MODEL_REPO` / `LLAMACPP_MODEL_FILE`）指定本地 GGUF 翻译模型。
+- **后端选择与离线覆盖**：`GPU_BACKEND` 默认为 `auto`（优先使用支持 CUDA 13 的 NVIDIA 显卡；不支持 CUDA 13 的旧款 N 卡如 GTX 10 系列，以及无 N 卡时的 AMD / Intel Arc 独立显卡均自动回退至 Vulkan 后端），必要时可在 `config/config.json` 中手动设为 `cuda` 或 `vulkan`。如需手动提供运行库或权重，可将对应后端的官方 Windows x64 运行库解压到 `./models/runtime/llama-cpp/`（或在 `config/config.json` 设置 `LLAMACPP_SERVER_PATH`），并通过 `LLAMACPP_GGUF_PATH`（或 `LLAMACPP_MODEL_REPO` / `LLAMACPP_MODEL_FILE`）指定本地 GGUF 翻译模型。
 
 ## 翻译风格与词表
 
@@ -104,16 +104,18 @@ API 翻译与本地翻译均按批处理，遇到空译文、原文回显、假�
 
 ### 显卡不可用或显存不足
 
-语音识别与本地翻译优先使用 NVIDIA CUDA 加速（驱动需支持 CUDA 13），无 NVIDIA 显卡时自动使用 AMD 独立显卡的 Vulkan 后端（实验性支持，请使用较新 AMD Adrenalin 驱动），不支持核显或 CPU 回退。语音识别最低需要 4 GB 物理显存（`ASR_MIN_PHYSICAL_VRAM_MB` 默认 `4096`），搭配本地 7B 翻译推荐 8 GB 及以上显存。
+语音识别与本地翻译优先使用 NVIDIA CUDA 13 加速（Turing / RTX 20 / GTX 16 及以上，计算能力 ≥ 7.5）；不支持 CUDA 13 的旧款 NVIDIA 独立显卡（如 GTX 10 系列，计算能力 < 7.5，实验性）、AMD 独立显卡（请使用较新 AMD Adrenalin 驱动）及 Intel Arc 独立显卡（实验性支持，请使用较新 Intel Graphics 驱动）均自动使用 Vulkan 后端，不支持核显或 CPU 回退。显卡物理显存门槛为 **≥ 8 GB**（`ASR_MIN_PHYSICAL_VRAM_MB` 默认 `7168`，可兼容实际报告 `7949–8192 MiB` 的各类 8 GB 显卡）。
 
 ### 语音识别与自定义模型
 
 长视频会自动在低能量停顿处按默认 180 秒目标上限分块识别（尾段过短时最多顺延 15% 合并，避免切出极短碎片），并结合原文句末与停顿边界整理字幕时间轴。常用高级配置项可在 `config/config.json` 中设置：
 
-- `ASR_MODEL_REPO` / `ASR_MODEL_FILE` / `ASR_MMPROJ_FILE`：切换默认语音识别仓库或文件名。
+- `ASR_MODEL_REPO` / `ASR_MODEL_FILE` / `ASR_MMPROJ_FILE`：切换默认语音识别仓库或文件名（例如切换为原版 MOSS 等兼容 GGUF 模型）。
 - `ASR_GGUF_PATH` / `ASR_MMPROJ_PATH`：直接指定本地 GGUF 主模型与音频投影文件路径。
+- `ASR_SOURCE_LANG`：指定源视频语音语言（如 `en`、`ru`、`ko`、`auto`，留空默认按日语优化），同步控制多音轨匹配、ASR 提示词与翻译提示词；也可在命令行通过 `--source-lang` 单次覆盖。
 - `ASR_MOSS_HOTWORDS`：补充人名、专有名词等识别热词。
 - `SUBTITLE_FILTER_VOCALISATIONS`：设为 `"1"` 开启纯喘息 / 语气词过滤（默认 `"0"` 关闭，也可在控制台左侧 **翻译设置** 中直接切换）；在分句后、翻译与排版前生效，规则阈值位于 `src/subtitles/vocalisation.py` 顶部常量。
+- `SUBTITLE_STRIP_PUNCTUATION`：设为 `"1"` 开启导出 SRT 时去除标点符号并以空格替代（默认 `"0"` 关闭，也可在控制台左侧 **翻译设置** 中直接切换）；仅作用于导出排版，保留内部归档原文，切换后可直接对已完成任务执行 **重新导出** 即时生效。
 
 ### 取消任务与 GPU 释放
 
@@ -127,11 +129,15 @@ API 翻译与本地翻译均按批处理，遇到空译文、原文回显、假�
 
 ### 命令行与本地接口
 
-除桌面窗口外，`jav-sub` 也提供无头命令行（`run` / `doctor` / `config`，支持 `--json`）、无窗口本地服务（`--no-window`）以及本地 HTTP + SSE 接口：
+除桌面窗口外，`jav-sub` 也提供无头命令行（`run` / `doctor` / `config` / `jobs` / `models` / `storage`，均支持 `--json`）、无窗口本地服务（`--no-window`）以及本地 HTTP + SSE 接口：
 
 ```powershell
-# 命令行生成字幕（输出结构化 JSONL）
+# 命令行生成字幕（支持目录递归、单次参数覆盖与 --dry-run 预演）
 .\jav-sub-cli.cmd run sample-a.mp4 --mode bilingual --on-exists skip --json
+
+# 读取已完成任务的结构化双语字幕或查看全部配置项 Schema
+.\jav-sub-cli.cmd jobs subtitles <job_id> --json
+.\jav-sub-cli.cmd config schema --json
 
 # 仅启动本地 HTTP + SSE 服务（不打开桌面窗口）
 .\jav-sub-cli.cmd --no-window
@@ -141,11 +147,11 @@ API 翻译与本地翻译均按批处理，遇到空译文、原文回显、假�
 
 ### 存储与清理
 
-点击控制台右上角 **存储与清理** 图标可按分类查看空间占用并执行二次确认清理：
+点击控制台右上角 **存储与清理** 图标（或命令行运行 `storage summary` / `storage clean --yes`）可按分类查看空间占用并执行二次确认清理：
 
 - **推荐清理（默认勾选）**：包含 `v1.0.x` 与早期旧格式识别缓存、已完成任务的临时文件与历史 `cache/uv/` 安装缓存（自动保留待重启升级文件与未结束/失败任务音频），以及 7 天前的 `.log` 历史日志。
-- **其他可清理内容（默认折叠、不勾选）**：包含现役识别缓存（`cache/asr/chunks.db` 与未迁移的旧分块 JSON）、翻译缓存（`cache/llm/`）、失败任务保留的提取音频与升级备份（`tmp/upgrade-leftovers/`）、经清单校验的正式任务归档（`outputs/`，含陌生文件的目录自动跳过，不影响已导出 `.srt`；清理后对应历史任务卡的 **`···` 重新导出 / 重新翻译** 入口将提示归档已清理），以及可逐项勾选的 **未使用的模型权重**（仅涵盖受管旧版本与历代官方退役仓库，现役权重与自定义模型受保护；配置或清单损坏时自动禁清）。
-- **并发与暂停规则**：存在运行中或排队中的任务、正在归档重导出、正在执行软件/模型更新，或同目录开着其他程序窗口时禁止清理；全部任务处于「已暂停」状态时允许清理，并自动保护暂停任务的音频、重译依赖的源归档与待重试导出归档。
+- **其他可清理内容（默认折叠、不勾选）**：包含现役识别缓存（`cache/asr/chunks.db` 与未迁移的旧分块 JSON）、翻译缓存（`cache/llm/`）、失败任务保留的提取音频与升级备份（`tmp/upgrade-leftovers/`）、经清单校验的正式任务归档（`outputs/`，含陌生文件的目录自动跳过，不影响已导出 `.srt`；清理后对应历史任务卡的 **`···` 重新导出 / 重新翻译** 入口将提示归档已清理），以及可逐项勾选的 **未使用的模型权重**（以当前 `config/config.json` 实际配置的现役 ASR 与翻译模型为准，自动保护当前配置模型及分片 GGUF、含陌生文件的目录与 `models/` 下自定义平铺目录，并将 `models/asr-managed/` 与 `models/hub/` 中未在配置中启用的旧版本、已切换掉的其他仓库或同仓库旧量化权重文件纳入可选清理；配置或清单损坏时自动禁清）。
+- **并发与暂停规则**：存在运行中或排队中的任务、正在归档重导出、正在执行软件/模型更新，或同目录开着其他程序窗口时禁止清理（清理期间持有跨进程维护锁，同步阻止命令行修改配置）；全部任务处于「已暂停」状态时允许清理，并自动保护暂停任务的音频、重译依赖的源归档与待重试导出归档。
 
 ### 目录用途与清理
 

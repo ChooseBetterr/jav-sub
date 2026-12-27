@@ -5,6 +5,8 @@ from __future__ import annotations
 import functools
 import re
 
+from subtitles.ja_style import strip_subtitle_punctuation
+
 ASCII_ALNUM_WEIGHT = 0.55
 ASCII_OTHER_WEIGHT = 0.35
 
@@ -125,15 +127,28 @@ def wrap_zh_subtitle_text(
     return f"{top}\n{bottom}"
 
 
-def format_target_cue(text: str, *, target_lang: str = "简体中文", line_max_units: float = 16.0) -> str:
+def format_target_cue(
+    text: str,
+    *,
+    target_lang: str = "简体中文",
+    line_max_units: float = 16.0,
+    strip_punctuation: bool = False,
+) -> str:
     raw = str(text or "").replace("\\n", "\n").strip()
     if not raw:
         return ""
     if not is_chinese_target(target_lang):
-        lines = [re.sub(r"\s+", " ", ln).strip() for ln in raw.split("\n") if ln.strip()]
+        prepared = strip_subtitle_punctuation(raw) if strip_punctuation else raw
+        lines = [re.sub(r"\s+", " ", ln).strip() for ln in prepared.split("\n") if ln.strip()]
         return "\n".join(lines[:2]) if len(lines) <= 2 else " ".join(lines)
     converted = convert_chinese_variant(raw, target_lang)
     raw_lines = [ln.strip() for ln in converted.split("\n") if ln.strip()]
     if len(raw_lines) == 2 and all(ln.startswith(("—", "―", "-")) for ln in raw_lines):
+        if strip_punctuation:
+            stripped = [strip_subtitle_punctuation(normalize_zh_subtitle_text(ln)) for ln in raw_lines]
+            return "\n".join(ln for ln in stripped if ln)
         return "\n".join(normalize_zh_subtitle_text(ln) for ln in raw_lines)
-    return wrap_zh_subtitle_text(normalize_zh_subtitle_text(converted), line_max_units=line_max_units)
+    normalized = normalize_zh_subtitle_text(converted)
+    if strip_punctuation:
+        normalized = strip_subtitle_punctuation(normalized)
+    return wrap_zh_subtitle_text(normalized, line_max_units=line_max_units)

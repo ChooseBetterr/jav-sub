@@ -16,7 +16,7 @@ jav-sub.exe 即可直接启动程序。
    中途断网或关闭窗口后重新双击 jav-sub.exe 会自动续装。
 
 语音识别与本地翻译共用本地推理运行库（启动后按显卡自动准备到 models\runtime\llama-cpp\：
-NVIDIA 显卡为 CUDA 运行库约 630 MB，AMD 显卡为 Vulkan 运行库约 37 MB）；语音识别模型
+NVIDIA 显卡为 CUDA 运行库约 630 MB，AMD 与 Intel Arc 显卡为 Vulkan 运行库约 37 MB）；语音识别模型
 （MOSS-Transcribe-Diarize BF16，约 1.8 GB）在首次识别时自动下载；本地翻译模型
 （Hy-MT3-7B Q4，约 4.8 GB）在首次本地翻译时自动下载。
 
@@ -26,7 +26,7 @@ NVIDIA 显卡为 CUDA 运行库约 630 MB，AMD 显卡为 Vulkan 运行库约 37
 
 长期使用如需释放磁盘空间，可点击界面右上角「存储与清理」图标，一键清理旧版废弃缓存、
 临时文件与历史安装缓存及 7 天前日志，或按需展开清理现役缓存、历史归档及未使用的
-旧版模型权重（自动保护现役模型、运行/暂停任务与已导出 .srt；语音识别缓存默认使用
+模型权重（以当前配置为准自动保护现役模型，同时保护运行/暂停任务与已导出 .srt；语音识别缓存默认使用
 单文件 SQLite 并按上限自动淘汰，发布版同步依赖不再累积 cache\uv\）。
 
 升级到新版本
@@ -63,7 +63,7 @@ NVIDIA 显卡为 CUDA 运行库约 630 MB，AMD 显卡为 Vulkan 运行库约 37
 
   jav-sub-cli.cmd --doctor
 
-自检会检查程序文件、FFmpeg、可用独立显卡（NVIDIA CUDA / AMD Vulkan）与 Python 依赖，缺失依赖会自动补装。
+自检会检查程序文件、FFmpeg、可用独立显卡（NVIDIA CUDA / AMD·Intel Vulkan）与 Python 依赖，缺失依赖会自动补装。
 若提示缺少 Microsoft Edge WebView2 运行时，可在微软官网下载安装：
 https://developer.microsoft.com/en-us/microsoft-edge/webview2/
 
@@ -71,8 +71,8 @@ https://developer.microsoft.com/en-us/microsoft-edge/webview2/
 --------
 
 * 请解压到普通可写目录并预留约 10 GB 空间，勿放在 C:\Program Files。
-* 需要 NVIDIA 独立显卡（驱动支持 CUDA 13）或 AMD 独立显卡（Vulkan，实验性支持）；
-  语音识别最低 4 GB 物理显存，搭配本地翻译推荐 >= 8 GB 显存。
+* 需要 NVIDIA 独立显卡（Turing 及以上支持 CUDA 13；不支持 CUDA 13 的旧款 N 卡自动回退 Vulkan，实验性）、
+  AMD 独立显卡（Vulkan）或 Intel Arc 独立显卡（Vulkan，实验性支持），需 >= 8 GB 显存。
 * 反馈问题时可提供 logs\ 下对应的 .run.log、app-<PID>.log 或 asr-worker-*.log 片段，
   请勿附带 API Key 或 config\config.json。
 
@@ -89,4 +89,7 @@ https://developer.microsoft.com/en-us/microsoft-edge/webview2/
   jav-sub-cli.cmd --reinstall                 重新安装 .venv 运行环境
   jav-sub-cli.cmd --install-only              仅完成安装/自检/升级后退出
   jav-sub-cli.cmd run sample-a.mp4 --json     命令行无头生成字幕并输出 JSONL 进度
-  jav-sub-cli.cmd config validate --json      校验 config\config.json 配置项
+  jav-sub-cli.cmd jobs list --json            查看历史与当前队列任务（另支持 show/subtitles/reexport/retranslate）
+  jav-sub-cli.cmd models status --json        查看或预下载（prepare）推理运行库与模型
+  jav-sub-cli.cmd storage summary --json      扫描存储占用（清理需 storage clean ... --yes）
+  jav-sub-cli.cmd config schema --json        查询全部可配置项（另支持 show/validate/set/reset）

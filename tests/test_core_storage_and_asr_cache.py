@@ -497,7 +497,9 @@ def test_unused_model_exact_whitelist_config_error_and_fail_closed(tmp_path: Pat
     assert "hub:jaykwok/Qwen3-ASR-1.7B-JA-Anime-Galgame-hf:1111111111111111111111111111111111111111" in obs_by_id
     assert "hub:tencent/Hy-MT3-7B-GGUF:3333333333333333333333333333333333333333" in obs_by_id
     assert "hub:tencent/Hy-MT3-7B-GGUF:2222222222222222222222222222222222222222" not in obs_by_id
-    assert not any("SakuraLLM" in k for k in obs_by_id)
+    # Config-driven `models/hub/` scan: unconfigured standard HF repos are opt-in cleanable,
+    # while flat dirs under `models/`, custom `asr-managed/` dirs, and polluted HF repos stay protected.
+    assert "hub:SakuraLLM/sample-a:4444444444444444444444444444444444444444" in obs_by_id
     assert "flat:jaykwok-Qwen3-ASR-1.7B-JA-Anime-Galgame-hf" in obs_by_id
     assert "flat:jaykwok-MOSS-Transcribe-Diarize-JA-NSFW-GGUF" in obs_by_id
     assert "flat:jaykwok-Qwen3-ASR-0.6B-JA-Anime-Galgame-hf" not in obs_by_id
@@ -516,7 +518,7 @@ def test_unused_model_exact_whitelist_config_error_and_fail_closed(tmp_path: Pat
     assert not qwen_repo.exists()
     assert hymt_active_files["Hy-MT3-7B-Q4_K_M.gguf"].is_file()
     assert not (hymt_repo / "snapshots" / "3333333333333333333333333333333333333333").exists()
-    assert sakura_stranger_repo.is_dir()
+    assert not sakura_stranger_repo.exists()
     assert flat_sakura.is_dir()
     assert (flat_qwen_stranger / "sample-a.srt").is_file()
     assert (flat_hymt_empty_weights / "notes.txt").is_file()
@@ -636,3 +638,227 @@ def test_workspace_exclusive_maintenance_blocks_peer_and_bootstrap_no_cache(
     (dev_dir / ".venv").mkdir(parents=True)
     bootstrap.sync_environment(dev_dir, yes=True)
     assert "--no-cache" not in seen_cmds[-1]
+
+
+def test_storage_config_driven_custom_moss_and_same_repo_quant_cleanup(tmp_path: Path) -> None:
+    ws = WorkspacePaths(tmp_path / "ws")
+    ws.ensure_runtime_dirs()
+    settings = SettingsManager(ws)
+
+    # 1. Seed bundled MOSS in `models/asr-managed/`.
+    rev_bundled = ws.models_dir / "asr-managed" / "aaaa1111bbbb"
+    rev_bundled.mkdir(parents=True)
+    bundled_m = rev_bundled / "MOSS-Transcribe-Diarize-JA-NSFW-BF16.gguf"
+    bundled_p = rev_bundled / "mmproj-MOSS-Transcribe-Diarize-JA-NSFW-BF16.gguf"
+    bundled_m.write_bytes(b"B" * 4096)
+    bundled_p.write_bytes(b"P" * 2048)
+    write_active_asr_manifest(
+        ws,
+        repo="jaykwok/MOSS-Transcribe-Diarize-JA-NSFW-GGUF",
+        revision="a" * 40,
+        model_file=bundled_m.name,
+        mmproj_file=bundled_p.name,
+        model_path=bundled_m,
+        mmproj_path=bundled_p,
+        model_sha256="1" * 64,
+        mmproj_sha256="2" * 64,
+        installed_via="bundled",
+    )
+
+    # 2. Switch config to a custom vanilla MOSS repo BEFORE downloading it:
+    #    must NOT fail-closed due to old bundled manifest, and must keep `asr-managed/` until custom weights exist.
+    custom_repo_id = "OpenMOSS/MOSS-GGUF"
+    snap_custom = settings.save(
+        {
+            "ASR_MODEL_REPO": custom_repo_id,
+            "ASR_MODEL_FILE": "moss.gguf",
+            "ASR_MMPROJ_FILE": "mmproj.gguf",
+        }
+    )
+    prot_before = build_storage_protection(ws, snap_custom)
+    assert prot_before.model_protection_ok is True
+    assert prot_before.active_asr_present is False
+    sum_before = scan_storage(ws, snap_custom, prot_before)
+    assert not any(it["id"].startswith("asr-managed:") for it in sum_before["obsolete_models"])
+
+    # 3. Once custom vanilla MOSS is downloaded into `models/hub/`, it is protected and old bundled `asr-managed/` is cleanable.
+    hub_dir = ws.models_dir / "hub"
+    custom_repo, custom_files = _create_hf_hub_revision(
+        hub_dir,
+        custom_repo_id,
+        "c" * 40,
+        {
+            "moss.gguf": b"V" * 5000,
+            "mmproj.gguf": b"M" * 3000,
+        },
+        ref_name="main",
+    )
+    prot_custom = build_storage_protection(ws, snap_custom)
+    assert prot_custom.model_protection_ok is True
+    assert prot_custom.active_asr_present is True
+    obs_custom = {it["id"]: it for it in scan_storage(ws, snap_custom, prot_custom)["obsolete_models"]}
+    assert "asr-managed:aaaa1111bbbb" in obs_custom
+    assert not any("OpenMOSS" in k for k in obs_custom)
+
+    # 4. Switch config back to bundled MOSS: bundled `asr-managed/` is protected again, and custom MOSS in `models/hub/` becomes cleanable.
+    snap_back = settings.reset(["ASR_MODEL_REPO", "ASR_MODEL_FILE", "ASR_MMPROJ_FILE"])
+    prot_back = build_storage_protection(ws, snap_back)
+    obs_back = {it["id"]: it for it in scan_storage(ws, snap_back, prot_back)["obsolete_models"]}
+    assert "asr-managed:aaaa1111bbbb" not in obs_back
+    custom_hub_id = f"hub:{custom_repo_id}:{'c' * 40}"
+    assert custom_hub_id in obs_back
+    clean_custom = clean_storage(ws, snap_back, prot_back, categories=[], model_item_ids=[custom_hub_id])
+    assert clean_custom["freed_bytes"] > 0
+    assert not custom_repo.exists()
+    assert not custom_files["moss.gguf"].exists()
+    assert bundled_m.is_file()
+
+    # 5. Same-repo quant switch: Q4 + Q8 in the same `tencent/Hy-MT3-7B-GGUF` revision.
+    #    Switching config to Q8 protects Q8 and exposes Q4 as an individual `hub-file:` item.
+    hymt_rev = "d" * 40
+    _hymt_repo, hymt_files = _create_hf_hub_revision(
+        hub_dir,
+        "tencent/Hy-MT3-7B-GGUF",
+        hymt_rev,
+        {
+            "Hy-MT3-7B-Q4_K_M.gguf": b"4" * 4096,
+            "Hy-MT3-7B-Q8_0.gguf": b"8" * 8192,
+        },
+        ref_name="main",
+    )
+    snap_q8 = settings.save({"LLAMACPP_MODEL_FILE": "Hy-MT3-7B-Q8_0.gguf"})
+    prot_q8 = build_storage_protection(ws, snap_q8)
+    obs_q8 = {it["id"]: it for it in scan_storage(ws, snap_q8, prot_q8)["obsolete_models"]}
+    q4_file_id = f"hub-file:tencent/Hy-MT3-7B-GGUF:{hymt_rev}:Hy-MT3-7B-Q4_K_M.gguf"
+    assert q4_file_id in obs_q8
+    assert not any("Q8_0" in k for k in obs_q8)
+
+    res_q4 = clean_storage(ws, snap_q8, prot_q8, categories=[], model_item_ids=[q4_file_id])
+    assert res_q4["freed_bytes"] >= 4096
+    assert not hymt_files["Hy-MT3-7B-Q4_K_M.gguf"].exists()
+    assert hymt_files["Hy-MT3-7B-Q8_0.gguf"].is_file()
+
+    # 6. Switching to an explicit external `LLAMACPP_GGUF_PATH` unprotects the old `tencent/Hy-MT3-7B-GGUF` Hub repo.
+    ext_gguf = tmp_path / "external_translator.gguf"
+    ext_gguf.write_bytes(b"E" * 2048)
+    snap_ext = settings.save({"LLAMACPP_GGUF_PATH": str(ext_gguf)})
+    prot_ext = build_storage_protection(ws, snap_ext)
+    obs_ext = {it["id"]: it for it in scan_storage(ws, snap_ext, prot_ext)["obsolete_models"]}
+    assert f"hub:tencent/Hy-MT3-7B-GGUF:{hymt_rev}" in obs_ext
+
+
+def test_storage_audit_snapshot_stranger_sharded_gguf_and_web_reload(tmp_path: Path) -> None:
+    from web.runtime import WebRuntime
+
+    ws = WorkspacePaths(tmp_path / "ws2")
+    ws.ensure_runtime_dirs()
+    hub_dir = ws.models_dir / "hub"
+
+    # P1-3: Stranger `.srt` placed inside an HF snapshot (directly or in a nested subdir) blocks repo/revision deletion.
+    stranger_rev = "e" * 40
+    stranger_repo, _ = _create_hf_hub_revision(
+        hub_dir,
+        "Other/NestedNoteRepo",
+        stranger_rev,
+        {"weights.gguf": b"W" * 2048},
+        ref_name="main",
+    )
+    nested_note = stranger_repo / "snapshots" / stranger_rev / "notes" / "sample-b.srt"
+    nested_note.parent.mkdir(parents=True, exist_ok=True)
+    nested_note.write_text("user subtitle", encoding="utf-8")
+
+    # R2-2: Stranger `.srt` under `blobs/` or `.no_exist/` also protects the repo, while standard `.txt` (e.g. vocab.txt) stays cleanable.
+    blob_stranger_repo, _ = _create_hf_hub_revision(
+        hub_dir,
+        "Other/BlobNoteRepo",
+        "1" * 40,
+        {"weights.gguf": b"B" * 1024},
+        ref_name="main",
+    )
+    (blob_stranger_repo / "blobs" / "sample-c.srt").write_text("user sub", encoding="utf-8")
+
+    noexist_stranger_repo, _ = _create_hf_hub_revision(
+        hub_dir,
+        "Other/NoExistNoteRepo",
+        "2" * 40,
+        {"weights.gguf": b"N" * 1024},
+        ref_name="main",
+    )
+    ne_file = noexist_stranger_repo / ".no_exist" / ("2" * 40) / "sample-d.srt"
+    ne_file.parent.mkdir(parents=True, exist_ok=True)
+    ne_file.write_text("user sub", encoding="utf-8")
+
+    valid_txt_repo, _ = _create_hf_hub_revision(
+        hub_dir,
+        "Other/ValidTxtModel",
+        "3" * 40,
+        {"weights.gguf": b"T" * 1024, "vocab.txt": b"tok1\ntok2\n"},
+        ref_name="main",
+    )
+
+    snap = SettingsManager(ws).current()
+    prot = build_storage_protection(ws, snap)
+    obs = {it["id"]: it for it in scan_storage(ws, snap, prot)["obsolete_models"]}
+    assert not any("NestedNoteRepo" in k for k in obs)
+    assert not any("BlobNoteRepo" in k for k in obs)
+    assert not any("NoExistNoteRepo" in k for k in obs)
+    assert f"hub:Other/ValidTxtModel:{'3' * 40}" in obs
+    assert nested_note.is_file()
+    assert valid_txt_repo.is_dir()
+
+    # P2-2: Sharded GGUF (`-00001-of-00002.gguf` + `-00002-of-00002.gguf`) keeps sibling shards protected,
+    # while still exposing an unrelated unused quant in the same revision.
+    shard_rev = "f" * 40
+    _shard_repo, shard_files = _create_hf_hub_revision(
+        hub_dir,
+        "Vendor/Sharded-GGUF",
+        shard_rev,
+        {
+            "model-Q8-00001-of-00002.gguf": b"1" * 4096,
+            "model-Q8-00002-of-00002.gguf": b"2" * 4096,
+            "model-Q4_K_M.gguf": b"4" * 2048,
+        },
+        ref_name="main",
+    )
+    settings = SettingsManager(ws)
+    snap_shard = settings.save(
+        {
+            "LLAMACPP_MODEL_REPO": "Vendor/Sharded-GGUF",
+            "LLAMACPP_MODEL_FILE": "model-Q8-00001-of-00002.gguf",
+        }
+    )
+    prot_shard = build_storage_protection(ws, snap_shard)
+    obs_shard = {it["id"]: it for it in scan_storage(ws, snap_shard, prot_shard)["obsolete_models"]}
+    assert not any("00001-of-00002" in k or "00002-of-00002" in k for k in obs_shard)
+    assert f"hub-file:Vendor/Sharded-GGUF:{shard_rev}:model-Q4_K_M.gguf" in obs_shard
+    assert shard_files["model-Q8-00002-of-00002.gguf"].is_file()
+
+    # P1-4: WebRuntime reloads `config/config.json` from disk before storage_summary & cleanup so external CLI
+    # model switches immediately protect the newly active weight instead of listing it as obsolete.
+    hymt_rev = "a" * 40
+    _create_hf_hub_revision(
+        hub_dir,
+        "tencent/Hy-MT3-7B-GGUF",
+        hymt_rev,
+        {
+            "Hy-MT3-7B-Q4_K_M.gguf": b"4" * 4096,
+            "Hy-MT3-7B-Q8_0.gguf": b"8" * 8192,
+        },
+        ref_name="main",
+    )
+    settings.save(
+        {
+            "LLAMACPP_MODEL_REPO": "tencent/Hy-MT3-7B-GGUF",
+            "LLAMACPP_MODEL_FILE": "Hy-MT3-7B-Q4_K_M.gguf",
+        }
+    )
+    rt = WebRuntime(paths=ws)
+    try:
+        # External CLI process updates config.json to Q8_0 after WebRuntime already started.
+        SettingsManager(ws).save({"LLAMACPP_MODEL_FILE": "Hy-MT3-7B-Q8_0.gguf"})
+        web_sum = rt.storage_summary()
+        web_obs = {it["id"]: it for it in web_sum["obsolete_models"]}
+        assert not any("Q8_0" in k for k in web_obs)
+        assert f"hub-file:tencent/Hy-MT3-7B-GGUF:{hymt_rev}:Hy-MT3-7B-Q4_K_M.gguf" in web_obs
+    finally:
+        rt.shutdown()

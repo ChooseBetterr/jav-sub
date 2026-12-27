@@ -1234,7 +1234,7 @@ def test_amd_vulkan_gpu_discovery_dxgi_normalization_and_error_classification(
             "budget_bytes": 8 * gib,
             "current_usage_bytes": 0,
         },
-        # Non-AMD discrete GPU (only visible when GPU_BACKEND=vulkan is forced)
+        # Intel discrete GPU (Arc A770 16 GB) & Intel integrated GPU (UHD 770 128 MB)
         {
             "name": "Intel(R) Arc(TM) A770 Graphics",
             "vendor_id": 0x8086,
@@ -1244,10 +1244,19 @@ def test_amd_vulkan_gpu_discovery_dxgi_normalization_and_error_classification(
             "budget_bytes": 14 * gib,
             "current_usage_bytes": 0,
         },
+        {
+            "name": "Intel(R) UHD Graphics 770",
+            "vendor_id": 0x8086,
+            "flags": 0,
+            "luid": (50, 0),
+            "dedicated_bytes": 128 * 1024 * 1024,
+            "budget_bytes": 4 * gib,
+            "current_usage_bytes": 0,
+        },
     ]
 
     normalized = gpu_mod._normalize_dxgi_adapters(raw_dxgi)
-    assert len(normalized) == 3
+    assert len(normalized) == 4
     assert all(a["name"] != "Microsoft Basic Render Driver" for a in normalized)
 
     monkeypatch.setattr(gpu_mod, "_enum_dxgi_hardware_adapters", lambda: normalized)
@@ -1265,29 +1274,132 @@ def test_amd_vulkan_gpu_discovery_dxgi_normalization_and_error_classification(
     settings = SettingsManager(ws)
     snap_auto = settings.current()
 
-    nv_card = gpu_mod.GpuDeviceInfo(index=0, name="RTX 4060 Ti", total_mb=8188, free_mb=7000, used_mb=1188)
+    nv_card = gpu_mod.GpuDeviceInfo(
+        index=0, name="RTX 4060 Ti", total_mb=8188, free_mb=7000, used_mb=1188, compute_cap="8.9"
+    )
     monkeypatch.setattr(gpu_mod, "probe_nvidia_gpus", lambda: [nv_card])
     assert gpu_mod.probe_gpus(snap_auto)[0].backend == "cuda"
+    assert gpu_mod.allow_all_vulkan_discrete_devices(snap_auto) is False
 
-    # Without NVIDIA GPUs, auto falls back to AMD Vulkan.
+    # Legacy NVIDIA (Pascal GTX 10-series, compute_cap 6.1 < 7.5) automatically falls back to Vulkan in auto mode,
+    # and raises a clear error if user explicitly forces GPU_BACKEND=cuda.
+    gtx_1080 = gpu_mod.GpuDeviceInfo(
+        index=0,
+        name="NVIDIA GeForce GTX 1080 Ti",
+        total_mb=11264,
+        free_mb=10200,
+        used_mb=1064,
+        driver_version="576.02",
+        compute_cap="6.1",
+    )
+    assert gpu_mod.supports_cuda13(nv_card) is True
+    assert gpu_mod.supports_cuda13(gtx_1080) is False
+    # R4-1: Legacy NVIDIA name fallback when old drivers omit compute_cap or return N/A (must not misclassify Turing GTX 1660 Ti).
+    gtx_1080_na = gpu_mod.GpuDeviceInfo(
+        index=0, name="NVIDIA GeForce GTX 1080 Ti", total_mb=11264, free_mb=10200, used_mb=1064, compute_cap="N/A"
+    )
+    gtx_1080_empty = gpu_mod.GpuDeviceInfo(
+        index=0, name="NVIDIA GeForce GTX 1080 Ti", total_mb=11264, free_mb=10200, used_mb=1064, compute_cap=""
+    )
+    gtx_1660_empty = gpu_mod.GpuDeviceInfo(
+        index=0, name="NVIDIA GeForce GTX 1660 Ti", total_mb=8192, free_mb=7200, used_mb=992, compute_cap=""
+    )
+    assert gpu_mod.supports_cuda13(gtx_1080_na) is False
+    assert gpu_mod.supports_cuda13(gtx_1080_empty) is False
+    assert gpu_mod.supports_cuda13(gtx_1660_empty) is True
+
+    # Default 7168 MiB floor (8 GB tier): rejects <= 6 GB GPUs while admitting 7949-8192 MiB 8 GB GPUs.
+    assert gpu_mod.DEFAULT_MIN_PHYSICAL_VRAM_MB == 7168
+    assert snap_auto.get("ASR_MIN_PHYSICAL_VRAM_MB") == 7168
+    gpu_6g = gpu_mod.GpuDeviceInfo(index=0, name="RTX 2060", total_mb=6144, free_mb=5500, used_mb=644, compute_cap="7.5")
+    monkeypatch.setattr(gpu_mod, "probe_nvidia_gpus", lambda: [gpu_6g])
+    with pytest.raises(FatalCudaError, match="低于最低要求 7168 MB"):
+        gpu_mod.require_cuda_gpu(snapshot=snap_auto)
+    rx_7600_8g = gpu_mod.GpuDeviceInfo(
+        index=0, name="AMD Radeon RX 7600", total_mb=7949, free_mb=6800, used_mb=1149, backend="vulkan", vendor="amd"
+    )
     monkeypatch.setattr(gpu_mod, "probe_nvidia_gpus", lambda: [])
-    auto_amd = gpu_mod.probe_gpus(snap_auto)
-    assert len(auto_amd) == 2 and auto_amd[0].name == "AMD Radeon RX 7800 XT"
+    monkeypatch.setattr(
+        gpu_mod,
+        "_enum_dxgi_hardware_adapters",
+        lambda: [{"name": rx_7600_8g.name, "vendor_id": 0x1002, "vendor": "amd", "total_mb": 7949, "free_mb": 6800, "used_mb": 1149}],
+    )
+    assert gpu_mod.require_cuda_gpu(snapshot=snap_auto).name == "AMD Radeon RX 7600"
+
+    monkeypatch.setattr(gpu_mod, "probe_nvidia_gpus", lambda: [gtx_1080])
+    monkeypatch.setattr(gpu_mod, "_enum_dxgi_hardware_adapters", lambda: [])
+    auto_legacy_nv = gpu_mod.probe_gpus(snap_auto)
+    assert len(auto_legacy_nv) == 1
+    assert auto_legacy_nv[0].name == "NVIDIA GeForce GTX 1080 Ti"
+    assert auto_legacy_nv[0].backend == "vulkan" and auto_legacy_nv[0].vendor == "nvidia"
+    assert gpu_mod.allow_all_vulkan_discrete_devices(snap_auto) is True
+    with pytest.raises(FatalCudaError, match="不支持 CUDA 13"):
+        gpu_mod.require_cuda_gpu(snapshot=snap_auto.with_overrides(GPU_BACKEND="cuda"))
+
+    monkeypatch.setattr(gpu_mod, "_enum_dxgi_hardware_adapters", lambda: normalized)
+
+    # Without NVIDIA GPUs, auto falls back to AMD & Intel discrete Vulkan (AMD dGPU > Intel dGPU > AMD iGPU; 128 MB Intel iGPU excluded).
+    monkeypatch.setattr(gpu_mod, "probe_nvidia_gpus", lambda: [])
+    auto_vk = gpu_mod.probe_gpus(snap_auto)
+    assert [d.name for d in auto_vk] == [
+        "AMD Radeon RX 7800 XT",
+        "Intel(R) Arc(TM) A770 Graphics",
+        "AMD Radeon(TM) Graphics",
+    ]
     assert gpu_mod.require_cuda_gpu(min_physical_vram_mb=4096, snapshot=snap_auto).name == "AMD Radeon RX 7800 XT"
 
-    # Forced cuda fails when no NVIDIA GPU is present even if AMD exists.
+    # Intel Arc-only system (plus Intel UHD 128 MB iGPU) automatically discovers Intel Arc A770 on Vulkan.
+    intel_only_dxgi = [a for a in normalized if a["vendor"] == "intel"]
+    monkeypatch.setattr(gpu_mod, "_enum_dxgi_hardware_adapters", lambda: intel_only_dxgi)
+    auto_intel = gpu_mod.probe_gpus(snap_auto)
+    assert [d.name for d in auto_intel] == ["Intel(R) Arc(TM) A770 Graphics"]
+    assert auto_intel[0].backend == "vulkan" and auto_intel[0].vendor == "intel"
+
+    # A 2 GiB AMD Ryzen BIOS-UMA iGPU must NEVER outrank a 16 GiB Intel Arc or 11 GiB legacy GTX 1080 Ti in DXGI discovery.
+    amd_uma_2g = {
+        "name": "AMD Radeon(TM) Graphics",
+        "vendor_id": 0x1002,
+        "vendor": "amd",
+        "total_mb": 2048,
+        "free_mb": 1900,
+        "used_mb": 148,
+    }
+    monkeypatch.setattr(gpu_mod, "_enum_dxgi_hardware_adapters", lambda: [amd_uma_2g, intel_only_dxgi[0]])
+    assert gpu_mod.probe_gpus(snap_auto)[0].name == "Intel(R) Arc(TM) A770 Graphics"
+
+    gtx_dxgi = {
+        "name": "NVIDIA GeForce GTX 1080 Ti",
+        "vendor_id": 0x10DE,
+        "vendor": "nvidia",
+        "total_mb": 11264,
+        "free_mb": 10200,
+        "used_mb": 1064,
+    }
+    monkeypatch.setattr(gpu_mod, "probe_nvidia_gpus", lambda: [gtx_1080])
+    monkeypatch.setattr(gpu_mod, "_enum_dxgi_hardware_adapters", lambda: [amd_uma_2g, gtx_dxgi])
+    assert gpu_mod.probe_gpus(snap_auto)[0].name == "NVIDIA GeForce GTX 1080 Ti"
+    monkeypatch.setattr(gpu_mod, "probe_nvidia_gpus", lambda: [])
+
+    # Intel iGPU-only system (128 MB) returns no eligible GPUs in auto mode.
+    monkeypatch.setattr(gpu_mod, "_enum_dxgi_hardware_adapters", lambda: [intel_only_dxgi[1]])
+    assert gpu_mod.probe_gpus(snap_auto) == []
+
+    monkeypatch.setattr(gpu_mod, "_enum_dxgi_hardware_adapters", lambda: normalized)
+
+    # Forced cuda fails when no NVIDIA GPU is present even if AMD/Intel exists.
     snap_cuda = snap_auto.with_overrides(GPU_BACKEND="cuda")
     assert gpu_mod.probe_gpus(snap_cuda) == []
     with pytest.raises(FatalCudaError, match="NVIDIA CUDA"):
         gpu_mod.require_cuda_gpu(snapshot=snap_cuda)
 
-    # Forced vulkan allows AMD (first) and other discrete DXGI adapters.
+    # Forced vulkan allows all hardware DXGI adapters (discrete tier first: AMD > Intel, then iGPUs).
     snap_vk = snap_auto.with_overrides(GPU_BACKEND="vulkan")
     vk_forced = gpu_mod.probe_gpus(snap_vk)
     assert [d.name for d in vk_forced] == [
         "AMD Radeon RX 7800 XT",
-        "AMD Radeon(TM) Graphics",
         "Intel(R) Arc(TM) A770 Graphics",
+        "AMD Radeon(TM) Graphics",
+        "Intel(R) UHD Graphics 770",
     ]
 
     # Vulkan fatal errors map cleanly to OUT_OF_MEMORY / CUDA_ERROR.
@@ -1334,8 +1446,8 @@ def test_hub_vulkan_runtime_selection_legacy_cuda_compat_and_install(
         assert hub_mod._runtime_missing_reason(rt_dir, backend="vulkan", require_ggml_dlls=True) == "backend_mismatch"
 
     # 2. Strict discrete GPU filtering (single source of truth in core.gpu):
-    #    IGPU with 32 GiB shared RAM must NOT beat 16 GiB discrete AMD GPU,
-    #    and non-AMD discrete GPUs (e.g., Intel Arc) must be rejected when allow_non_amd_vulkan=False.
+    #    IGPU with 32 GiB shared RAM must NOT beat discrete GPUs; AMD & Intel discrete GPUs are accepted
+    #    in auto mode (AMD ranked first), while other discrete GPUs (e.g. legacy NVIDIA) require allow_non_amd_vulkan=True.
     from core import gpu as gpu_mod
 
     assert hub_mod.select_ggml_discrete_devices is gpu_mod.select_ggml_discrete_devices
@@ -1348,12 +1460,34 @@ def test_hub_vulkan_runtime_selection_legacy_cuda_compat_and_install(
         {"name": "Vulkan0", "description": "AMD Radeon(TM) Graphics", "type": 3, "total_mb": 32768, "free_mb": 28000},
         {"name": "Vulkan1", "description": "AMD Radeon RX 7800 XT", "type": 1, "total_mb": 16368, "free_mb": 14800},
         {"name": "Vulkan2", "description": "Intel(R) Arc(TM) A770", "type": 1, "total_mb": 16384, "free_mb": 15000},
+        {"name": "Vulkan3", "description": "NVIDIA GeForce GTX 1060", "type": 1, "total_mb": 6144, "free_mb": 5600},
     ]
     sel_auto, primary_auto = gpu_mod.select_ggml_discrete_devices(
         raw_ggml_devs, backend="vulkan", allow_non_amd_vulkan=False
     )
-    assert [d["name"] for d in sel_auto] == ["Vulkan1"]
+    # Auto mode accepts AMD & Intel discrete GPUs (same 16 GiB tier -> AMD ranked first), excludes iGPU and NVIDIA-on-Vulkan.
+    assert [d["name"] for d in sel_auto] == ["Vulkan1", "Vulkan2"]
     assert primary_auto == "Vulkan1"
+
+    # R4-2: Shared GiB-tier ranking keeps DXGI pre-check and GGML runtime selection aligned
+    # (a 2 GiB discrete AMD card must NOT outrank a 16 GiB Intel Arc or 11 GiB GTX 1080 Ti).
+    mixed_small_amd_vs_arc = [
+        {"name": "Vulkan0", "description": "AMD Radeon RX 550", "type": 1, "total_mb": 2048, "free_mb": 1800},
+        {"name": "Vulkan1", "description": "Intel(R) Arc(TM) A770", "type": 1, "total_mb": 16384, "free_mb": 15000},
+    ]
+    sel_mixed_arc, pri_mixed_arc = gpu_mod.select_ggml_discrete_devices(
+        mixed_small_amd_vs_arc, backend="vulkan", allow_non_amd_vulkan=False
+    )
+    assert pri_mixed_arc == "Vulkan1" and [d["name"] for d in sel_mixed_arc] == ["Vulkan1", "Vulkan0"]
+
+    mixed_small_amd_vs_gtx = [
+        {"name": "Vulkan0", "description": "AMD Radeon RX 550", "type": 1, "total_mb": 2048, "free_mb": 1800},
+        {"name": "Vulkan1", "description": "NVIDIA GeForce GTX 1080 Ti", "type": 1, "total_mb": 11264, "free_mb": 10000},
+    ]
+    sel_mixed_gtx, pri_mixed_gtx = gpu_mod.select_ggml_discrete_devices(
+        mixed_small_amd_vs_gtx, backend="vulkan", allow_non_amd_vulkan=True
+    )
+    assert pri_mixed_gtx == "Vulkan1" and [d["name"] for d in sel_mixed_gtx] == ["Vulkan1", "Vulkan0"]
 
     gpu_info = gpu_mod.ggml_device_to_gpu_info(sel_auto[0], index=0)
     assert gpu_info.runtime_name == "Vulkan1"
@@ -1361,7 +1495,7 @@ def test_hub_vulkan_runtime_selection_legacy_cuda_compat_and_install(
     assert gpu_info.backend == "vulkan" and gpu_info.vendor == "amd"
     assert gpu_info.total_mb == 16368 and gpu_info.free_mb == 14800 and gpu_info.used_mb == 1568
 
-    # MOSS audio encoder reuses the exact same discrete selector (Intel Vulkan0 vs AMD Vulkan1).
+    # MOSS audio encoder reuses the exact same discrete selector (AMD Vulkan1 ranked ahead of Intel Vulkan0; Intel alone works in auto).
     import types
     import asr.moss_ggml_engine as moss_mod
 
@@ -1381,17 +1515,27 @@ def test_hub_vulkan_runtime_selection_legacy_cuda_compat_and_install(
             {"name": "Vulkan1", "description": "AMD Radeon RX 7800 XT", "type": 1, "backend": "vulkan", "total_mb": 16368, "free_mb": 14800},
             "dev_amd",
         ),
+        (
+            {"name": "Vulkan2", "description": "NVIDIA GeForce GTX 1060", "type": 1, "backend": "vulkan", "total_mb": 6144, "free_mb": 5600},
+            "dev_nv_vk",
+        ),
     ]
     monkeypatch.setattr(moss_mod, "_collect_ggml_gpu_devices", lambda _libs: mixed_collected)
     monkeypatch.setattr(moss_mod.MossAudioEncoderGgml, "_load_mmproj_weights", lambda self: None)
     enc_auto = moss_mod.MossAudioEncoderGgml(fake_libs, tmp_path / "mmproj.gguf", allow_non_amd_vulkan=False)
     assert enc_auto.device_name == "Vulkan1" and enc_auto.gpu_dev == "dev_amd"
 
+    # Intel Arc-only works automatically in auto mode.
     monkeypatch.setattr(moss_mod, "_collect_ggml_gpu_devices", lambda _libs: [mixed_collected[0]])
+    enc_intel_auto = moss_mod.MossAudioEncoderGgml(fake_libs, tmp_path / "mmproj.gguf", allow_non_amd_vulkan=False)
+    assert enc_intel_auto.device_name == "Vulkan0" and enc_intel_auto.gpu_dev == "dev_intel"
+
+    # Non-AMD/Intel Vulkan (e.g. NVIDIA GTX 1060 on Vulkan) requires explicit GPU_BACKEND=vulkan (allow_non_amd_vulkan=True).
+    monkeypatch.setattr(moss_mod, "_collect_ggml_gpu_devices", lambda _libs: [mixed_collected[2]])
     with pytest.raises(RuntimeError, match="ggml GPU 设备不可用"):
         moss_mod.MossAudioEncoderGgml(fake_libs, tmp_path / "mmproj.gguf", allow_non_amd_vulkan=False)
     enc_forced = moss_mod.MossAudioEncoderGgml(fake_libs, tmp_path / "mmproj.gguf", allow_non_amd_vulkan=True)
-    assert enc_forced.device_name == "Vulkan0" and enc_forced.gpu_dev == "dev_intel"
+    assert enc_forced.device_name == "Vulkan2" and enc_forced.gpu_dev == "dev_nv_vk"
 
     # Model updater default trial-load forwards `allow_non_amd_vulkan` according to `GPU_BACKEND`.
     from core import model_updater as mu_mod
@@ -1414,18 +1558,30 @@ def test_hub_vulkan_runtime_selection_legacy_cuda_compat_and_install(
     assert seen_trial_flags == [False, True]
 
     intel_only = [raw_ggml_devs[2]]
-    assert hub_mod.select_ggml_discrete_devices(intel_only, backend="vulkan", allow_non_amd_vulkan=False) == ([], "")
-    sel_forced, primary_forced = hub_mod.select_ggml_discrete_devices(
-        intel_only, backend="vulkan", allow_non_amd_vulkan=True
+    sel_intel_auto, primary_intel_auto = hub_mod.select_ggml_discrete_devices(
+        intel_only, backend="vulkan", allow_non_amd_vulkan=False
     )
-    assert [d["name"] for d in sel_forced] == ["Vulkan2"] and primary_forced == "Vulkan2"
+    assert [d["name"] for d in sel_intel_auto] == ["Vulkan2"] and primary_intel_auto == "Vulkan2"
 
-    # IGPU-only system yields zero discrete GPUs.
+    nv_vk_only = [raw_ggml_devs[3]]
+    assert hub_mod.select_ggml_discrete_devices(nv_vk_only, backend="vulkan", allow_non_amd_vulkan=False) == ([], "")
+    sel_forced, primary_forced = hub_mod.select_ggml_discrete_devices(
+        nv_vk_only, backend="vulkan", allow_non_amd_vulkan=True
+    )
+    assert [d["name"] for d in sel_forced] == ["Vulkan3"] and primary_forced == "Vulkan3"
+
+    # IGPU-only system yields zero discrete GPUs (both AMD and Intel iGPUs).
     assert hub_mod.select_ggml_discrete_devices([raw_ggml_devs[0]], backend="vulkan", allow_non_amd_vulkan=True) == ([], "")
 
-    # Text line parser also strictly rejects Intel-only output in auto mode.
-    assert hub_mod.parse_llama_device_lines(
+    # Text line parser accepts Intel Arc in auto mode and rejects non-AMD/Intel Vulkan in auto mode.
+    intel_lines, intel_prim = hub_mod.parse_llama_device_lines(
         ["  Vulkan0: Intel(R) Arc(TM) A770 (16384 MiB, 14000 MiB free)"],
+        backend="vulkan",
+        allow_non_amd_vulkan=False,
+    )
+    assert len(intel_lines) == 1 and intel_prim == "Vulkan0"
+    assert hub_mod.parse_llama_device_lines(
+        ["  Vulkan0: NVIDIA GeForce GTX 1060 (6144 MiB, 5600 MiB free)"],
         backend="vulkan",
         allow_non_amd_vulkan=False,
     ) == ([], "")
@@ -1515,7 +1671,10 @@ def test_hub_vulkan_runtime_selection_legacy_cuda_compat_and_install(
     meta = json.loads((rt_dir / "install-meta.json").read_text(encoding="utf-8"))
     assert meta["backend"] == "vulkan"
     assert "primary_device" not in meta
-    assert meta["devices"] == ["Vulkan1: AMD Radeon RX 7800 XT (16368 MiB, 14800 MiB free)"]
+    assert meta["devices"] == [
+        "Vulkan1: AMD Radeon RX 7800 XT (16368 MiB, 14800 MiB free)",
+        "Vulkan2: Intel(R) Arc(TM) A770 (16384 MiB, 15000 MiB free)",
+    ]
     assert meta["cudart_installed"] is False
     assert hub_mod.check_llama_runtime_ready(ws, snap) == (True, None)
 

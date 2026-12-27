@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import logging
-import math
 import shutil
 import threading
 import time
@@ -16,7 +15,13 @@ from core.errors import AppError, OutputConflictError
 
 logger = logging.getLogger(__name__)
 from core.events import AppEvent, EventBus
-from core.gpu import GpuCoordinator, probe_gpus, resolve_gpu_backend_preference
+from core.gpu import (
+    DEFAULT_MIN_PHYSICAL_VRAM_MB,
+    GpuCoordinator,
+    probe_gpus,
+    resolve_gpu_backend_preference,
+    supports_cuda13,
+)
 from core.hub import (
     PINNED_LLAMACPP_VERSION,
     check_gguf_ready,
@@ -45,7 +50,7 @@ from core.store import (
 )
 from core.updater import UpdateManager
 from pipeline.publisher import (
-    load_verified_bilingual_archive,
+    build_job_subtitles_payload,
     reexport_from_generation,
     verify_generation_dir,
 )
@@ -433,99 +438,7 @@ class WebRuntime:
                 raise AppError("CORRUPT_GENERATION", "该任务未关联内部归档，无法读取结构化字幕。")
 
             gen_dir = Path(gen_str)
-            manifest, archive = load_verified_bilingual_archive(gen_dir)
-            meta = archive.get("metadata") if isinstance(archive.get("metadata"), dict) else {}
-            raw_cues = archive.get("cues") or []
-            cues: list[dict[str, Any]] = []
-            for idx, rec in enumerate(raw_cues):
-                if not isinstance(rec, dict):
-                    raise AppError("CORRUPT_GENERATION", "归档字幕条目格式损坏。")
-                raw_id = rec.get("id", idx)
-                raw_start = rec.get("start")
-                raw_end = rec.get("end")
-                if not isinstance(raw_id, int) or isinstance(raw_id, bool):
-                    raise AppError("CORRUPT_GENERATION", "归档字幕条目编号无效。")
-                if isinstance(raw_start, bool) or isinstance(raw_end, bool):
-                    raise AppError("CORRUPT_GENERATION", "归档字幕条目类型无效。")
-                try:
-                    cue_id = raw_id
-                    start_s = float(raw_start)
-                    end_s = float(raw_end)
-                except (TypeError, ValueError, OverflowError) as exc:
-                    raise AppError("CORRUPT_GENERATION", "归档字幕时间轴格式损坏。") from exc
-                if not (math.isfinite(start_s) and math.isfinite(end_s)):
-                    raise AppError("CORRUPT_GENERATION", "归档字幕时间轴包含无效数值。")
-                cues.append(
-                    {
-                        "id": cue_id,
-                        "start": start_s,
-                        "end": end_s,
-                        "speaker": str(rec.get("speaker") or ""),
-                        "ja": str(rec.get("ja") or ""),
-                        "translation": str(rec.get("translation") or ""),
-                        "exported": bool(rec.get("exported", False)),
-                    }
-                )
-
-            raw_degraded = meta.get("asr_degraded_ranges")
-            asr_degraded_ranges: list[dict[str, Any]] = []
-            if raw_degraded is not None:
-                if not isinstance(raw_degraded, list):
-                    raise AppError("CORRUPT_GENERATION", "归档降级区间元数据格式损坏。")
-                for item in raw_degraded:
-                    if not isinstance(item, dict):
-                        raise AppError("CORRUPT_GENERATION", "归档降级区间条目格式损坏。")
-                    d_start = item.get("start")
-                    d_end = item.get("end")
-                    d_reason = item.get("reason")
-                    d_empty = item.get("empty")
-                    if (
-                        isinstance(d_start, bool)
-                        or isinstance(d_end, bool)
-                        or not isinstance(d_empty, bool)
-                        or d_reason not in ("loop_detected", "truncated_at_cap")
-                    ):
-                        raise AppError("CORRUPT_GENERATION", "归档降级区间条目类型或枚举无效。")
-                    try:
-                        ds = float(d_start)
-                        de = float(d_end)
-                    except (TypeError, ValueError, OverflowError) as exc:
-                        raise AppError("CORRUPT_GENERATION", "归档降级区间时间轴格式损坏。") from exc
-                    if not (math.isfinite(ds) and math.isfinite(de)) or ds < 0.0 or de <= ds:
-                        raise AppError("CORRUPT_GENERATION", "归档降级区间时间轴范围无效。")
-                    asr_degraded_ranges.append(
-                        {
-                            "start": ds,
-                            "end": de,
-                            "reason": d_reason,
-                            "empty": d_empty,
-                        }
-                    )
-
-            gen_id = str(job.get("generation_id") or gen_dir.name)
-            has_translation = bool(manifest.get("has_translation"))
-            payload: dict[str, Any] = {
-                "schema_version": 1,
-                "job_id": str(job["job_id"]),
-                "run_id": str(job["run_id"]),
-                "generation_id": gen_id,
-                "job_kind": str(job.get("job_kind") or "video"),
-                "video_path": str(job["video_path"]),
-                "output_path": str(job["output_path"]),
-                "mode": str(manifest.get("mode") or job.get("mode") or ""),
-                "target_lang": str(
-                    manifest.get("target_lang")
-                    or meta.get("target_lang")
-                    or job.get("target_lang")
-                    or ""
-                ),
-                "has_translation": has_translation,
-                "asr_degraded": bool(asr_degraded_ranges),
-                "asr_degraded_ranges": asr_degraded_ranges,
-                "cue_count": len(cues),
-                "exported_cue_count": sum(1 for c in cues if c["exported"]),
-                "cues": cues,
-            }
+            payload = build_job_subtitles_payload(job, gen_dir)
             return (payload, False, epoch, rev)
 
     def reexport_job(
@@ -599,6 +512,8 @@ class WebRuntime:
                 on_exists=export_policy,
                 protected_norms=protected_inputs,
                 reserved_output_norms=active_outs,
+                strip_punctuation=self.settings.current().strip_punctuation,
+                forbidden_dir=self.paths.outputs_dir,
             )
             return {
                 "ok": True,
@@ -888,7 +803,7 @@ class WebRuntime:
         )
 
     def storage_summary(self) -> dict[str, Any]:
-        snap = self.settings.current()
+        snap = self.settings.reload()
         prot = self._build_storage_protection(snap)
         summary = scan_storage(self.paths, snap, prot)
         with self._queue_cv:
@@ -949,7 +864,7 @@ class WebRuntime:
                         self.runner.asr_worker.shutdown()
                     except Exception:
                         logger.debug("Evicting idle ASR worker before storage cleanup failed", exc_info=True)
-                snap = self.settings.current()
+                snap = self.settings.reload()
                 prot = self._build_storage_protection(snap)
                 result = clean_storage(
                     self.paths,
@@ -1051,14 +966,14 @@ class WebRuntime:
         }
         if include_cuda_probe:
             gpus = probed_gpus if probed_gpus else probe_gpus(snap)
-            min_asr = int(snap.get("ASR_MIN_PHYSICAL_VRAM_MB", 4096))
+            min_asr = int(snap.get("ASR_MIN_PHYSICAL_VRAM_MB", DEFAULT_MIN_PHYSICAL_VRAM_MB))
             if not gpus:
                 if pref == "cuda":
                     warn_msg = "未检测到 NVIDIA CUDA 显卡（程序不支持 CPU 回退），请检查驱动。"
                 elif pref == "vulkan":
-                    warn_msg = "未检测到可用的 AMD Vulkan 独立显卡（程序不支持 CPU 回退），请检查驱动。"
+                    warn_msg = "未检测到可用的 Vulkan 独立显卡（程序不支持 CPU 回退），请检查驱动。"
                 else:
-                    warn_msg = "未检测到 NVIDIA (CUDA) 或 AMD (Vulkan) 独立显卡（程序不支持 CPU 回退），请检查显卡与驱动。"
+                    warn_msg = "未检测到 NVIDIA (CUDA) 或 AMD / Intel (Vulkan) 独立显卡（程序不支持 CPU 回退），请检查显卡与驱动。"
                 cuda_info = {
                     "checked": True,
                     "ok": False,
@@ -1067,16 +982,26 @@ class WebRuntime:
                 }
             else:
                 g0 = gpus[0]
-                if g0.total_mb < min_asr:
+                if pref == "cuda" and g0.backend == "cuda" and not supports_cuda13(g0):
+                    cap_label = g0.compute_cap or "未知"
                     cuda_info = {
                         "checked": True,
                         "ok": False,
                         "backend": g0.backend,
                         "device": g0.name,
                         "total_mb": g0.total_mb,
-                        "warning": f"显卡 {g0.name} ({g0.total_mb} MB) 低于语音识别最低要求 ({min_asr} MB)。",
+                        "warning": f"显卡 {g0.name}（计算能力 {cap_label}）不支持 CUDA 13；请将 GPU_BACKEND 设为 auto 或 vulkan 以自动使用 Vulkan 后端。",
                     }
-                elif use_local_llm and g0.total_mb < 7500:
+                elif g0.total_mb < min_asr:
+                    cuda_info = {
+                        "checked": True,
+                        "ok": False,
+                        "backend": g0.backend,
+                        "device": g0.name,
+                        "total_mb": g0.total_mb,
+                        "warning": f"显卡 {g0.name} ({g0.total_mb} MB) 低于最低显存要求 ({min_asr} MB，需 ≥ 8 GB 显存)。",
+                    }
+                elif use_local_llm and g0.total_mb < DEFAULT_MIN_PHYSICAL_VRAM_MB:
                     cuda_info = {
                         "checked": True,
                         "ok": True,

@@ -9,10 +9,13 @@ from pathlib import Path
 from core.errors import FatalCudaError
 from core.gpu import (
     GpuDeviceInfo,
+    _legacy_nvidia_as_vulkan,
     probe_amd_gpus,
     probe_nvidia_gpus,
     probe_vulkan_gpus,
     resolve_gpu_backend_preference,
+    supports_cuda13,
+    vulkan_device_rank,
 )
 from core.settings import ConfigSnapshot
 
@@ -51,6 +54,7 @@ class LlamaVramPlan:
     parallel: int
     total_ctx: int
     estimated_vram_mib: float
+    gpu_index: int = 0
 
 
 _SCALAR_SIZES: dict[int, str] = {
@@ -146,7 +150,28 @@ def _probe_planner_gpus(snapshot: ConfigSnapshot) -> list[GpuDeviceInfo]:
     if pref == "vulkan":
         return probe_vulkan_gpus(include_non_amd=True)
     nv = probe_nvidia_gpus()
-    return nv if nv else probe_amd_gpus()
+    nv_cuda13 = [g for g in nv if supports_cuda13(g)]
+    if nv_cuda13:
+        return nv_cuda13
+    if nv:
+        vk_all = probe_vulkan_gpus(include_non_amd=True)
+        return vk_all if vk_all else _legacy_nvidia_as_vulkan(nv)
+    amd = probe_amd_gpus()
+    vk = probe_vulkan_gpus(include_non_amd=False)
+    if not amd:
+        return vk
+    if not vk:
+        return amd
+    merged: dict[tuple[str, int], GpuDeviceInfo] = {(g.name, g.total_mb): g for g in vk}
+    for g in amd:
+        merged[(g.name, g.total_mb)] = g
+    return sorted(
+        merged.values(),
+        key=lambda g: vulkan_device_rank(
+            g.total_mb, 2 if g.vendor == "amd" else (1 if g.vendor == "intel" else 0)
+        ),
+        reverse=True,
+    )
 
 
 def plan_llama_vram(
@@ -166,9 +191,19 @@ def plan_llama_vram(
         gpus = _probe_planner_gpus(snapshot)
         if not gpus:
             raise FatalCudaError(
-                "未检测到可用的 NVIDIA (CUDA) 或 AMD (Vulkan) 独立显卡，无法启动本地翻译服务。"
+                "未检测到可用的 NVIDIA (CUDA) 或 AMD / Intel (Vulkan) 独立显卡，无法启动本地翻译服务。"
             )
         gpu = gpus[0]
+        if (
+            resolve_gpu_backend_preference(snapshot) == "cuda"
+            and gpu.backend == "cuda"
+            and not supports_cuda13(gpu)
+        ):
+            cap_label = gpu.compute_cap or "未知"
+            raise FatalCudaError(
+                f"显卡 {gpu.name}（计算能力 {cap_label}）不支持 CUDA 13；"
+                "请将 GPU_BACKEND 设为 auto 或 vulkan 以自动使用 Vulkan 后端。"
+            )
 
     if isinstance(cfg_ctx, int) and isinstance(cfg_par, int):
         est = estimate_vram_mib(geom, cfg_par, cfg_ctx)
@@ -177,6 +212,7 @@ def plan_llama_vram(
             parallel=cfg_par,
             total_ctx=cfg_ctx * cfg_par,
             estimated_vram_mib=est,
+            gpu_index=int(gpu.index),
         )
 
     ctx_s = (
@@ -215,4 +251,5 @@ def plan_llama_vram(
         parallel=par,
         total_ctx=par * ctx_s,
         estimated_vram_mib=needed,
+        gpu_index=int(gpu.index),
     )

@@ -131,7 +131,7 @@ def read_app_version(root: Path | None = None) -> str:
             return match.group(1).strip()
     except OSError:
         pass
-    return "1.1.11"
+    return "1.1.12"
 
 
 @dataclass(frozen=True)
@@ -259,7 +259,7 @@ def write_bytes_atomic(path: Path, data: bytes) -> None:
     target = Path(path)
     target.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp_name = tempfile.mkstemp(
-        prefix=f".{target.name}.",
+        prefix=f"{target.name}.",
         suffix=".tmp",
         dir=str(target.parent),
     )
@@ -372,6 +372,23 @@ class WorkspaceInstanceLock:
             if self._slot_is_alive(entry):
                 peers += 1
         return peers
+
+    @contextmanager
+    def gate_lock(self, *, timeout_s: float = 1.0) -> Iterator[None]:
+        """Serialize brief workspace config writes against `exclusive_maintenance`."""
+        self.slots_dir.mkdir(parents=True, exist_ok=True)
+        lock = FileLock(str(self.gate_path), timeout=max(0.1, float(timeout_s)))
+        try:
+            lock.acquire()
+        except Timeout as exc:
+            raise RuntimeError("工作区正在执行维护清理，请稍后重试。") from exc
+        try:
+            yield
+        finally:
+            try:
+                lock.release()
+            except OSError:
+                pass
 
     @contextmanager
     def exclusive_maintenance(self, *, timeout_s: float = 1.0) -> Iterator[None]:

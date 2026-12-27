@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import ctypes
 import json
+import math
 import os
 import shutil
 import uuid
@@ -107,6 +109,103 @@ def load_verified_bilingual_archive(gen_dir: Path) -> tuple[dict[str, Any], dict
     return (manifest, archive)
 
 
+def build_job_subtitles_payload(job: dict[str, Any], gen_dir: Path) -> dict[str, Any]:
+    """Validate a finished job's `.bilingual.json` archive and return the `schema_version: 1` payload."""
+    manifest, archive = load_verified_bilingual_archive(gen_dir)
+    meta = archive.get("metadata") if isinstance(archive.get("metadata"), dict) else {}
+    raw_cues = archive.get("cues") or []
+    cues: list[dict[str, Any]] = []
+    for idx, rec in enumerate(raw_cues):
+        if not isinstance(rec, dict):
+            raise AppError("CORRUPT_GENERATION", "归档字幕条目格式损坏。")
+        raw_id = rec.get("id", idx)
+        raw_start = rec.get("start")
+        raw_end = rec.get("end")
+        if not isinstance(raw_id, int) or isinstance(raw_id, bool):
+            raise AppError("CORRUPT_GENERATION", "归档字幕条目编号无效。")
+        if isinstance(raw_start, bool) or isinstance(raw_end, bool):
+            raise AppError("CORRUPT_GENERATION", "归档字幕条目类型无效。")
+        try:
+            cue_id = raw_id
+            start_s = float(raw_start)
+            end_s = float(raw_end)
+        except (TypeError, ValueError, OverflowError) as exc:
+            raise AppError("CORRUPT_GENERATION", "归档字幕时间轴格式损坏。") from exc
+        if not (math.isfinite(start_s) and math.isfinite(end_s)):
+            raise AppError("CORRUPT_GENERATION", "归档字幕时间轴包含无效数值。")
+        cues.append(
+            {
+                "id": cue_id,
+                "start": start_s,
+                "end": end_s,
+                "speaker": str(rec.get("speaker") or ""),
+                "ja": str(rec.get("ja") or ""),
+                "translation": str(rec.get("translation") or ""),
+                "exported": bool(rec.get("exported", False)),
+            }
+        )
+
+    raw_degraded = meta.get("asr_degraded_ranges")
+    asr_degraded_ranges: list[dict[str, Any]] = []
+    if raw_degraded is not None:
+        if not isinstance(raw_degraded, list):
+            raise AppError("CORRUPT_GENERATION", "归档降级区间元数据格式损坏。")
+        for item in raw_degraded:
+            if not isinstance(item, dict):
+                raise AppError("CORRUPT_GENERATION", "归档降级区间条目格式损坏。")
+            d_start = item.get("start")
+            d_end = item.get("end")
+            d_reason = item.get("reason")
+            d_empty = item.get("empty")
+            if (
+                isinstance(d_start, bool)
+                or isinstance(d_end, bool)
+                or not isinstance(d_empty, bool)
+                or d_reason not in ("loop_detected", "truncated_at_cap")
+            ):
+                raise AppError("CORRUPT_GENERATION", "归档降级区间条目类型或枚举无效。")
+            try:
+                ds = float(d_start)
+                de = float(d_end)
+            except (TypeError, ValueError, OverflowError) as exc:
+                raise AppError("CORRUPT_GENERATION", "归档降级区间时间轴格式损坏。") from exc
+            if not (math.isfinite(ds) and math.isfinite(de)) or ds < 0.0 or de <= ds:
+                raise AppError("CORRUPT_GENERATION", "归档降级区间时间轴范围无效。")
+            asr_degraded_ranges.append(
+                {
+                    "start": ds,
+                    "end": de,
+                    "reason": d_reason,
+                    "empty": d_empty,
+                }
+            )
+
+    gen_id = str(job.get("generation_id") or gen_dir.name)
+    has_translation = bool(manifest.get("has_translation"))
+    return {
+        "schema_version": 1,
+        "job_id": str(job["job_id"]),
+        "run_id": str(job["run_id"]),
+        "generation_id": gen_id,
+        "job_kind": str(job.get("job_kind") or "video"),
+        "video_path": str(job["video_path"]),
+        "output_path": str(job["output_path"]),
+        "mode": str(manifest.get("mode") or job.get("mode") or ""),
+        "target_lang": str(
+            manifest.get("target_lang")
+            or meta.get("target_lang")
+            or job.get("target_lang")
+            or ""
+        ),
+        "has_translation": has_translation,
+        "asr_degraded": bool(asr_degraded_ranges),
+        "asr_degraded_ranges": asr_degraded_ranges,
+        "cue_count": len(cues),
+        "exported_cue_count": sum(1 for c in cues if c["exported"]),
+        "cues": cues,
+    }
+
+
 def extract_source_cues_from_archive(gen_dir: Path) -> tuple[list[dict[str, Any]], dict[str, Any]]:
     """Load verified Japanese source cues and archive metadata from an existing generation."""
     _manifest, archive = load_verified_bilingual_archive(gen_dir)
@@ -178,6 +277,28 @@ def _publish_exclusive_from_tmp(tmp_path: Path, dest: Path, raw_bytes: bytes) ->
             raise
 
 
+def _clear_windows_hidden_attr(path: Path) -> None:
+    """Clear Windows/SMB `FILE_ATTRIBUTE_HIDDEN` on exported user-facing files if set."""
+    if os.name != "nt":
+        return
+    try:
+        kernel32 = ctypes.windll.kernel32
+        attrs = int(kernel32.GetFileAttributesW(str(path)))
+        if attrs != 0xFFFFFFFF and (attrs & 0x2):
+            kernel32.SetFileAttributesW(str(path), attrs & ~0x2)
+    except Exception:
+        pass
+
+
+def _infer_archive_forbidden_dir(gen_dir: Path, forbidden_dir: Path | None) -> Path:
+    if forbidden_dir is not None:
+        return Path(forbidden_dir).expanduser().resolve()
+    gen_res = Path(gen_dir).expanduser().resolve()
+    if gen_res.parent.name == "generations" and len(gen_res.parents) >= 3:
+        return gen_res.parents[2]
+    return gen_res.parent
+
+
 def write_srt_with_policy(
     raw_bytes: bytes,
     target_srt_path: Path,
@@ -186,6 +307,7 @@ def write_srt_with_policy(
     run_id: str = "",
     protected_norms: set[str] | None = None,
     reserved_output_norms: set[str] | None = None,
+    forbidden_dir: Path | None = None,
 ) -> Path:
     """Publish SRT bytes obeying `on_exists` (`overwrite` | `skip` | `rename`), input protection, and active reservations."""
     strategy = str(on_exists or "overwrite").strip().lower()
@@ -195,6 +317,11 @@ def write_srt_with_policy(
     reserved_outs = {str(p).lower() for p in (reserved_output_norms or set())}
     blocked_for_rename = protected | reserved_outs
     dest = Path(target_srt_path).expanduser().resolve()
+    if forbidden_dir is not None and dest.is_relative_to(Path(forbidden_dir).expanduser().resolve()):
+        raise AppError(
+            "INVALID_OUTPUT_PATH",
+            f"目标输出路径不能指向程序内部归档目录：{dest}",
+        )
     dest.parent.mkdir(parents=True, exist_ok=True)
 
     # Hard boundary: never overwrite a protected input `.srt` under any strategy.
@@ -209,18 +336,21 @@ def write_srt_with_policy(
         strategy = "rename"
 
     # Always include a unique random nonce so concurrent exports to the same target never share a temp file.
+    # Avoid a leading dot so Linux/Samba NAS shares (`hide dot files`) do not mark exported `.srt` files Hidden.
     unique_nonce = uuid.uuid4().hex[:12]
     tag = f"{run_id}.{unique_nonce}" if run_id else unique_nonce
-    tmp_export = dest.with_name(f".{dest.name}.{tag}.tmp")
+    tmp_export = dest.with_name(f"{dest.name}.{tag}.tmp")
     write_bytes_atomic(tmp_export, raw_bytes)
     try:
         if strategy == "overwrite":
             replace_atomically(tmp_export, dest)
+            _clear_windows_hidden_attr(dest)
             return dest
 
         if strategy == "skip":
             try:
                 _publish_exclusive_from_tmp(tmp_export, dest, raw_bytes)
+                _clear_windows_hidden_attr(dest)
                 return dest
             except FileExistsError as exc:
                 raise AppError(
@@ -233,6 +363,7 @@ def write_srt_with_policy(
         if str(dest).lower() not in blocked_for_rename:
             try:
                 _publish_exclusive_from_tmp(tmp_export, dest, raw_bytes)
+                _clear_windows_hidden_attr(dest)
                 return dest
             except FileExistsError:
                 pass
@@ -244,6 +375,7 @@ def write_srt_with_policy(
                 continue
             try:
                 _publish_exclusive_from_tmp(tmp_export, cand, raw_bytes)
+                _clear_windows_hidden_attr(cand)
                 return cand
             except FileExistsError:
                 continue
@@ -263,10 +395,16 @@ def reexport_from_generation(
     on_exists: str = "overwrite",
     protected_norms: set[str] | None = None,
     reserved_output_norms: set[str] | None = None,
+    strip_punctuation: bool = False,
+    source_lang: str | None = None,
+    forbidden_dir: Path | None = None,
 ) -> tuple[Path, int]:
     """Re-format and atomically export a verified generation archive in `zh` / `bilingual` / `ja_only` mode."""
     if mode not in ("zh", "bilingual", "ja_only"):
         raise AppError("INVALID_MODE", f"不支持的导出模式：{mode}")
+    eff_forbidden = _infer_archive_forbidden_dir(gen_dir, forbidden_dir)
+    if Path(target_srt_path).expanduser().resolve().is_relative_to(eff_forbidden):
+        raise AppError("INVALID_OUTPUT_PATH", "目标输出路径不能指向程序内部归档目录。")
     _manifest, archive = load_verified_bilingual_archive(gen_dir)
     raw_cues = archive.get("cues") or []
     meta = archive.get("metadata") if isinstance(archive.get("metadata"), dict) else {}
@@ -295,11 +433,18 @@ def reexport_from_generation(
         )
 
     eff_lang = (target_lang or str(meta.get("target_lang") or "")).strip() or "简体中文"
+    eff_source_lang = (
+        str(source_lang).strip()
+        if source_lang is not None
+        else str(meta.get("source_lang") or "").strip()
+    )
     srt_content, records = build_srt_and_bilingual_records(
         cues,
         None if mode == "ja_only" else translations,
         mode=mode,
         target_lang=eff_lang,
+        strip_punctuation=strip_punctuation,
+        source_lang=eff_source_lang,
     )
     exported_cues = sum(1 for r in records if r.get("exported"))
     try:
@@ -310,6 +455,7 @@ def reexport_from_generation(
             run_id="reexport",
             protected_norms=protected_norms,
             reserved_output_norms=reserved_output_norms,
+            forbidden_dir=eff_forbidden,
         )
     except AppError:
         raise
@@ -325,6 +471,7 @@ def export_verified_generation(
     on_exists: str = "overwrite",
     protected_norms: set[str] | None = None,
     reserved_output_norms: set[str] | None = None,
+    forbidden_dir: Path | None = None,
 ) -> tuple[Path, int]:
     manifest = verify_generation_dir(gen_dir)
     if manifest is None:
@@ -342,6 +489,7 @@ def export_verified_generation(
             run_id="recover",
             protected_norms=protected_norms,
             reserved_output_norms=reserved_output_norms,
+            forbidden_dir=_infer_archive_forbidden_dir(gen_dir, forbidden_dir),
         )
     except AppError:
         raise
@@ -366,12 +514,16 @@ def publish_job_outputs(
     on_exists: str = "overwrite",
     protected_norms: set[str] | None = None,
     reserved_output_norms: set[str] | None = None,
+    strip_punctuation: bool = False,
+    source_lang: str = "",
 ) -> PublishedOutput:
     srt_content, records = build_srt_and_bilingual_records(
         cues,
         translations,
         mode=mode,
         target_lang=target_lang,
+        strip_punctuation=strip_punctuation,
+        source_lang=source_lang,
     )
     exported_cues = sum(1 for r in records if r.get("exported"))
     degraded_meta = (metadata or {}).get("asr_degraded_ranges")
@@ -460,6 +612,7 @@ def publish_job_outputs(
             run_id=run_id,
             protected_norms=protected_norms,
             reserved_output_norms=reserved_output_norms,
+            forbidden_dir=paths.outputs_dir,
         )
     except AppError as exc:
         export_err = exc.user_message

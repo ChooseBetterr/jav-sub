@@ -46,37 +46,128 @@
 
 ## 无头命令行（CLI）
 
+无头 CLI 提供 `run`、`doctor`、`config`、`jobs`、`models`、`storage` 六组子命令，全部支持 `--json` 结构化输出，便于脚本或 AI Agent 直接发现参数、预演路径、流式监控并消费字幕结果。
+
+### Agent / 自动化最小工作流
+
+1. `doctor --json`：检查 FFmpeg、独立显卡与配置是否就绪。
+2. `config schema --json`：枚举全部可用配置键、类型、取值范围与默认值（无需硬编码配置表）。
+3. `models status --json` / `models prepare --json`：检查并按需预下载运行库、语音识别模型与本地翻译模型。
+4. `run <视频或目录> --dry-run --json`：预演目录展开、输出路径、冲突策略与单次覆盖参数，确认无误后去掉 `--dry-run` 正式执行。
+5. `jobs subtitles <job_id> --json`：读取已完成任务经 SHA-256 校验的结构化双语字幕（与 `GET /api/jobs/{job_id}/subtitles` 返回完全一致的 `schema_version: 1` 格式）。
+6. `jobs reexport` / `jobs retranslate`：基于内部归档零显卡重新排版导出，或跳过识别按新参数重译。
+
+### `run`：批处理视频、目录与 SRT
+
 ```powershell
-# 生成字幕（支持视频或已有日文 .srt）
+# 生成字幕（支持单个/多个视频、目录自动展开或已有 .srt）
 # --mode: zh | bilingual | ja_only（默认 zh）
 # --on-exists: overwrite | skip | rename（默认 overwrite）
-# 可选覆盖: --output-dir <目录> --backend llamacpp|openai --target-lang <语言> --max-workers <并发数>
 .\jav-sub-cli.cmd run sample-a.mp4 --mode bilingual --on-exists skip --json
+
+# 递归扫描目录中全部视频，预演执行计划后再正式运行
+.\jav-sub-cli.cmd run D:\media\batch --recursive --output-dir D:\subs --dry-run --json
+.\jav-sub-cli.cmd run D:\media\batch --recursive --output-dir D:\subs --on-exists skip --json
+
+# 单文件指定精确输出路径，并附带单次覆盖参数（不改写 config/config.json）
+.\jav-sub-cli.cmd run sample-a.mp4 --output D:\subs\sample-a.zh.srt `
+  --style "自然口语" --glossary-file D:\subs\terms.txt --strip-punctuation --json
+
+# 识别并翻译其他语言视频（可按需单次切换原版 MOSS 等任意兼容 GGUF 模型）
+.\jav-sub-cli.cmd run sample-b.mp4 --source-lang en --target-lang 简体中文 `
+  --asr-repo OpenMOSS-Team/MOSS-Transcribe-Diarize-GGUF `
+  --asr-model MOSS-Transcribe-Diarize-BF16.gguf `
+  --asr-mmproj mmproj-MOSS-Transcribe-Diarize-BF16.gguf --json
 
 # 直接翻译已有日文 SRT（自动跳过语音识别，不会覆盖原文件）
 .\jav-sub-cli.cmd run sample-b.ja.srt --mode zh --json
+```
 
+`run` 常用单次覆盖参数（均仅对本次任务生效，不会写入 `config/config.json`）：
+
+| 参数 | 作用 |
+| --- | --- |
+| `--recursive` / `-r` | 输入路径为目录时递归扫描子目录中的视频文件（自动忽略 `.srt`） |
+| `--output <路径>` | 单文件模式下的精确目标 `.srt` 路径（必须以 `.srt` 结尾，不可与 `--output-dir` 同用，禁止覆盖源文件或写入 `outputs/` 内部归档目录） |
+| `--output-dir <目录>` | 批量输出目录（默认保存到源文件同目录，禁止指向 `outputs/` 内部归档目录） |
+| `--dry-run` | 仅输出展开后的输入、目标路径、冲突检查与脱敏后的生效参数，不执行推理 |
+| `--backend llamacpp\|openai` | 覆盖翻译后端 |
+| `--source-lang <语言>`（别名 `--asr-lang`） | 指定源语音语言（如 `ja` / `en` / `ru` / `ko` / `auto`），同步影响多音轨选择、ASR 提示词与翻译提示词；留空默认按日语优化 |
+| `--target-lang <语言>` | 覆盖目标翻译语言 |
+| `--max-workers <并发数>` | 覆盖 API 并发请求数 |
+| `--asr-repo` / `--asr-model` / `--asr-mmproj` | 单次覆盖 ASR 仓库、主模型文件名或本地 GGUF 路径与音频投影 |
+| `--asr-prompt <文本>` / `--hotwords <文本>` | 单次覆盖 ASR 提示词或热词提示 |
+| `--model <模型名或路径>` | 单次覆盖翻译模型（API 对应 `LLM_MODEL_NAME`，本地对应 `LLAMACPP_MODEL_FILE` 或 `LLAMACPP_GGUF_PATH`） |
+| `--style <文本>` | 单次覆盖翻译风格指令 |
+| `--glossary <文本>` / `--glossary-file <路径>` | 单次传入或从 UTF-8 文件加载词汇表 |
+| `--filter-vocalisations` / `--no-filter-vocalisations` | 单次开启或关闭过滤纯喘息与语气词 |
+| `--strip-punctuation` / `--no-strip-punctuation` | 单次开启或关闭导出 SRT 去除标点（空格替代） |
+| `--set KEY=VALUE`（可重复） | 单次覆盖 `config schema` 中任意配置项 |
+
+### `doctor` 与 `config`：诊断与配置管理
+
+```powershell
 # 环境、GPU（CUDA / Vulkan）、FFmpeg 与模型就绪状态自检
 .\jav-sub-cli.cmd doctor --json
 
-# 查看、校验或修改 config/config.json 持久化配置
+# 查询全部配置项的机器可读 Schema（类型、默认值、范围、枚举、是否敏感）
+.\jav-sub-cli.cmd config schema --json
+
+# 查看、校验、修改或重置 config/config.json 持久化配置
 .\jav-sub-cli.cmd config show --json
 .\jav-sub-cli.cmd config validate --json
-.\jav-sub-cli.cmd config set TARGET_LANG=繁體中文 SUBTITLE_FILTER_VOCALISATIONS=1
+.\jav-sub-cli.cmd config set TARGET_LANG=繁體中文 SUBTITLE_STRIP_PUNCTUATION=1 --json
+.\jav-sub-cli.cmd config reset ASR_SOURCE_LANG TRANSLATION_STYLE --json
 ```
 
-### `--json` 输出与退出码
+### `jobs`：查询任务、读取结构化字幕、重导出与重译
 
-- `run --json` 逐行输出 UTF-8 JSONL（每行一条事件，包括 `job`、`log` 等），全部任务结束后最后输出一条 `kind: "summary"` 汇总记录（含 `ok` 与 `results` 列表）。
-- `doctor --json` 与 `config ... --json` 输出单个 JSON 对象。
+```powershell
+# 列出历史与队列任务（支持按状态筛选与条数限制）
+.\jav-sub-cli.cmd jobs list --status done,failed --limit 20 --json
+
+# 查看单个任务详情
+.\jav-sub-cli.cmd jobs show <job_id> --json
+
+# 读取已完成任务经 SHA-256 校验的结构化双语字幕（schema_version: 1）
+.\jav-sub-cli.cmd jobs subtitles <job_id> --json
+
+# 基于内部归档重新排版并导出 SRT（无需 GPU；未传 --on-exists 时，沿用原路径覆盖，新路径自动编号另存）
+.\jav-sub-cli.cmd jobs reexport <job_id> --mode bilingual --strip-punctuation --output D:\subs\sample-a.bi.srt --json
+
+# 跳过语音识别，按新参数重新翻译已有归档（自动继承归档源语言，未传 --on-exists 时新路径自动编号另存）
+.\jav-sub-cli.cmd jobs retranslate <job_id> --mode zh --target-lang English --json
+```
+
+### `models` 与 `storage`：模型预下载与安全清理
+
+```powershell
+# 查看运行库、ASR 与本地翻译模型就绪状态
+.\jav-sub-cli.cmd models status --json
+
+# 显式预下载并校验运行库与模型（支持 --backend、--ja-only 与 --set 临时指定自定义模型）
+.\jav-sub-cli.cmd models prepare --json
+
+# 扫描各存储分类与未在 config/config.json 中启用的模型缓存占用
+.\jav-sub-cli.cmd storage summary --json
+
+# 安全清理（必须显式传入 --yes；全程持有跨进程维护锁，阻止并发清理、配置修改或冲突实例）
+.\jav-sub-cli.cmd storage clean --recommended --yes --json
+.\jav-sub-cli.cmd storage clean --categories temp_and_uv,old_logs --model-items hub:owner/repo:<rev> --yes --json
+```
+
+### `--json` 输出、错误信封与退出码
+
+- **流式 JSONL 命令**（`run`、`jobs retranslate`、`models prepare`，不含 `--dry-run`）：每行输出一条 UTF-8 JSON 事件（`log` / `job` 等），结束时输出一条 `kind: "summary"` 汇总记录；若前置校验或执行中断，输出 `{"kind": "error", "ok": false, "code": "...", "message": "..."}`。
+- **单对象 JSON 命令**（`doctor`、`config`、`jobs list/show/subtitles/reexport`、`models status`、`storage` 以及 `--dry-run`）：输出单个 UTF-8 JSON 对象；参数解析失败或业务校验失败时同样向标准输出返回 `{"ok": false, "code": "...", "message": "..."}`，便于脚本统一解析。
 - 常用退出码：
 
 | 退出码 | 含义 |
 | --- | --- |
 | `0` | 执行成功（含全部按 `--on-exists skip` 跳过） |
-| `2` | 参数错误、批次输出路径冲突或配置文件损坏 |
+| `2` | 参数错误、未知配置键、任务不存在/未完成、路径冲突、缺少 `--yes`、工作区忙碌或配置文件损坏 |
 | `3` | `doctor` 检测到运行环境未就绪 |
-| `4` | 存在失败或导出失败的任务 |
+| `4` | 任务执行、导出或模型下载失败 |
 | `130` | 收到 `SIGINT`（Ctrl+C）取消 |
 
 ---
