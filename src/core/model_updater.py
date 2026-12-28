@@ -532,7 +532,9 @@ def _stream_verified_hf_file(
     expected_sha256: str,
     expected_bytes: int,
     cancel_event: threading.Event | None = None,
+    on_start: Callable[[int, int], None] | None = None,
     on_bytes: Callable[[int], None] | None = None,
+    on_verifying: Callable[[], None] | None = None,
     on_retry: Callable[[int, int], None] | None = None,
 ) -> Path:
     """Download one file from a fixed HF commit revision and verify its content SHA-256."""
@@ -544,6 +546,9 @@ def _stream_verified_hf_file(
 
     base = snapshot.hf_endpoint.rstrip("/")
     url = f"{base}/{repo}/resolve/{quote(revision, safe='')}/{quote(filename, safe='/')}"
+    offline_hint = (
+        f"（也可手动下载配对的主模型与 mmproj 两个 GGUF 文件放至 models/{repo_dir_slug(repo)}/）"
+    )
     return stream_download_verified(
         url,
         dest,
@@ -553,7 +558,9 @@ def _stream_verified_hf_file(
         attempts=3,
         cancel_event=cancel_event,
         cancel_message="模型下载已取消",
+        on_start=on_start,
         on_progress=(lambda done, _tot: on_bytes(done)) if on_bytes is not None else None,
+        on_verifying=on_verifying,
         on_retry=on_retry,
         on_mismatch=lambda exp, act: AppError(
             "MODEL_HASH_MISMATCH",
@@ -563,7 +570,10 @@ def _stream_verified_hf_file(
             "MODEL_DOWNLOAD_INCOMPLETE",
             f"模型文件 {filename} 下载大小异常（{got} / {exp} 字节）。",
         ),
-        on_failed=lambda exc: AppError("MODEL_DOWNLOAD_FAILED", f"下载模型文件 {filename} 失败：{exc}"),
+        on_failed=lambda exc: AppError(
+            "MODEL_DOWNLOAD_FAILED",
+            f"下载模型文件 {filename} 失败：{exc}{offline_hint}",
+        ),
         retry_non_app_only=True,
     )
 
@@ -624,7 +634,6 @@ def _download_and_stage_pair(
             final_paths.append(dest_file.resolve())
             continue
         prog = DownloadProgressLogger(log_label, on_status, total_bytes=exp_bytes)
-        prog.emit_start(exp_bytes)
 
         def _on_file_bytes(n: int, *, _lbl: str = label, _prog: DownloadProgressLogger = prog, _exp: int = exp_bytes) -> None:
             _report(_lbl, n)
@@ -639,7 +648,9 @@ def _download_and_stage_pair(
             expected_sha256=exp_sha,
             expected_bytes=exp_bytes,
             cancel_event=cancel_event,
+            on_start=prog.on_attempt_start,
             on_bytes=_on_file_bytes,
+            on_verifying=prog.emit_verifying,
             on_retry=prog.emit_retry,
         )
         prog.emit_done(verified=True)

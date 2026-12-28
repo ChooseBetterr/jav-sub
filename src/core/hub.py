@@ -17,6 +17,7 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable
+from urllib.parse import quote
 
 import httpx
 
@@ -58,6 +59,13 @@ _LIST_DEVICE_RE = re.compile(
     r"^\s*((?:CUDA|Vulkan)\d+)\s*:\s*(.+?)\s*\((\d+)\s*MiB,\s*(\d+)\s*MiB\s+free\)",
     re.IGNORECASE,
 )
+_CONTENT_RANGE_RE = re.compile(r"^bytes\s+(\d+)-(\d+)/(\d+|\*)$", re.IGNORECASE)
+_HEX40_RE = re.compile(r"^[0-9a-f]{40}$", re.IGNORECASE)
+_HEX64_RE = re.compile(r"^[0-9a-f]{64}$", re.IGNORECASE)
+MODELSCOPE_BASE_URL = "https://modelscope.cn"
+_MODELSCOPE_MIRROR_REPOS: dict[str, str] = {
+    "tencent/hy-mt3-7b-gguf": "Tencent-Hunyuan/Hy-MT3-7B-GGUF",
+}
 
 
 @dataclass(frozen=True)
@@ -952,9 +960,34 @@ class DownloadProgressLogger:
         self._last_speed_transfer = init
         if self.total_bytes > 0:
             self._last_emitted_pct = min(100.0, init * 100.0 / self.total_bytes)
-            self._emit(f"正在下载{self.label}（{_format_bytes_iec(self.total_bytes)}）...")
+            if init > 0:
+                self._emit(
+                    f"正在续传{self.label}（{_format_bytes_iec(init)} / {_format_bytes_iec(self.total_bytes)}）..."
+                )
+            else:
+                self._emit(f"正在下载{self.label}（{_format_bytes_iec(self.total_bytes)}）...")
+        elif init > 0:
+            self._emit(f"正在续传{self.label}（已下载 {_format_bytes_iec(init)}）...")
         else:
             self._emit(f"正在下载{self.label}...")
+
+    def on_attempt_start(self, total_bytes: int, initial_bytes: int = 0) -> None:
+        if not self._started:
+            self.emit_start(total_bytes, initial_bytes=initial_bytes)
+            return
+        if total_bytes > 0:
+            self.total_bytes = max(self.total_bytes, int(total_bytes))
+        init = max(0, int(initial_bytes or 0))
+        now = self._clock()
+        self._high_done = init
+        self._high_transfer = init
+        self._last_emitted_done = init
+        self._last_emitted_transfer = init
+        self._last_speed_transfer = init
+        self._last_speed_t = now
+        self._last_emit_t = now
+        if self.total_bytes > 0:
+            self._last_emitted_pct = min(100.0, init * 100.0 / self.total_bytes)
 
     def update(
         self,
@@ -1144,6 +1177,86 @@ def _make_hf_progress_tqdm_class(progress_logger: DownloadProgressLogger) -> typ
     return _HfDownloadProgressBar
 
 
+def _resolve_modelscope_file_meta(
+    snapshot: ConfigSnapshot,
+    ms_repo: str,
+    filename: str,
+) -> tuple[str, str, int]:
+    """Fetch pinned revision, SHA-256, and byte size for one file from ModelScope public API."""
+    api_url = f"{MODELSCOPE_BASE_URL}/api/v1/models/{ms_repo}/repo/files?Revision=master"
+    with build_sync_http_client(snapshot, timeout_s=20.0) as client:
+        resp = client.get(api_url)
+        resp.raise_for_status()
+        payload = resp.json()
+    data = payload.get("Data") if isinstance(payload, dict) else None
+    files = data.get("Files") if isinstance(data, dict) else None
+    if not isinstance(files, list):
+        raise ValueError("魔搭社区未返回有效文件列表")
+    for entry in files:
+        if not isinstance(entry, dict):
+            continue
+        if str(entry.get("Name") or "") == filename or str(entry.get("Path") or "") == filename:
+            rev = str(entry.get("Revision") or "").strip()
+            sha = str(entry.get("Sha256") or "").strip().lower()
+            try:
+                size = int(entry.get("Size") or 0)
+            except (TypeError, ValueError):
+                size = 0
+            if not _HEX40_RE.fullmatch(rev) or not _HEX64_RE.fullmatch(sha) or size <= 0:
+                raise ValueError(
+                    f"魔搭文件 {filename} 元数据不完整（revision={rev!r}, size={size}, has_sha256={bool(sha)}）"
+                )
+            return (rev, sha, size)
+    raise FileNotFoundError(f"魔搭仓库 {ms_repo} 未包含文件 {filename}")
+
+
+def _download_gguf_from_modelscope(
+    paths: WorkspacePaths,
+    snapshot: ConfigSnapshot,
+    repo_id: str,
+    ms_repo: str,
+    filename: str,
+    *,
+    label: str,
+    cancel_event: threading.Event | None = None,
+    on_status: Callable[[str], None] | None = None,
+) -> Path:
+    revision, expected_sha, expected_bytes = _resolve_modelscope_file_meta(snapshot, ms_repo, filename)
+    url = (
+        f"{MODELSCOPE_BASE_URL}/models/{ms_repo}/resolve/"
+        f"{quote(revision, safe='')}/{quote(filename, safe='/')}"
+    )
+    dest = paths.models_dir / repo_dir_slug(repo_id) / filename
+    ms_label = f"{label}（魔搭镜像）"
+    prog = DownloadProgressLogger(ms_label, on_status)
+
+    stream_download_verified(
+        url,
+        dest,
+        client_factory=lambda: build_sync_http_client(snapshot, timeout_s=180.0, follow_redirects=True),
+        expected_sha256=expected_sha,
+        expected_bytes=expected_bytes,
+        attempts=3,
+        cancel_event=cancel_event,
+        cancel_message="模型下载已取消",
+        on_start=prog.on_attempt_start,
+        on_progress=lambda done, total: prog.update(done_bytes=done, total_bytes=total),
+        on_verifying=prog.emit_verifying,
+        on_retry=prog.emit_retry,
+        on_mismatch=lambda exp, act: AppError(
+            "MODEL_HASH_MISMATCH",
+            f"模型文件 {filename} SHA-256 校验失败（期望 {exp[:12]}，实际 {act[:12]}）。",
+        ),
+        on_incomplete=lambda got, exp: AppError(
+            "MODEL_DOWNLOAD_INCOMPLETE",
+            f"模型文件 {filename} 下载大小异常（{got} / {exp} 字节）。",
+        ),
+        retry_non_app_only=True,
+    )
+    prog.emit_done(verified=bool(expected_sha))
+    return dest.resolve()
+
+
 def resolve_gguf_files(
     paths: WorkspacePaths,
     snapshot: ConfigSnapshot,
@@ -1164,6 +1277,7 @@ def resolve_gguf_files(
     paths.models_dir.mkdir(parents=True, exist_ok=True)
     hub_cache = paths.models_dir / "hub"
     hub_cache.mkdir(parents=True, exist_ok=True)
+    ms_repo = _MODELSCOPE_MIRROR_REPOS.get(repo_id.strip().lower(), "")
 
     resolved: list[Path] = []
     for idx, fname in enumerate(filenames):
@@ -1179,6 +1293,26 @@ def resolve_gguf_files(
             if idx < len(file_labels) and file_labels[idx].strip()
             else f"模型文件 {fname}"
         )
+        if snapshot.cn_mirror_enabled and ms_repo and not exp.strip():
+            try:
+                ms_path = _download_gguf_from_modelscope(
+                    paths,
+                    snapshot,
+                    repo_id,
+                    ms_repo,
+                    fname,
+                    label=label,
+                    cancel_event=cancel_event,
+                    on_status=on_status,
+                )
+                resolved.append(ms_path)
+                continue
+            except JobCancelledError:
+                raise
+            except Exception as exc:
+                logger.warning("ModelScope download failed for %s/%s, falling back to HF: %s", ms_repo, fname, exc)
+                if on_status is not None:
+                    on_status(f"{label}魔搭镜像下载失败，自动回退 Hugging Face...")
         prog = DownloadProgressLogger(label, on_status)
         tqdm_cls = _make_hf_progress_tqdm_class(prog) if on_status is not None else None
         dl_kwargs: dict[str, Any] = {
@@ -1187,6 +1321,9 @@ def resolve_gguf_files(
             "cache_dir": str(hub_cache),
             "endpoint": snapshot.hf_endpoint,
         }
+        if snapshot.cn_mirror_enabled and not snapshot.raw("HF_ENDPOINT", "").strip():
+            # Never forward user HF auth tokens to the built-in public third-party mirror.
+            dl_kwargs["token"] = False
         if tqdm_cls is not None:
             dl_kwargs["tqdm_class"] = tqdm_cls
         downloaded = hf_hub_download(**dl_kwargs)
@@ -1435,6 +1572,30 @@ def probe_llama_cuda_devices(server_exe: Path) -> list[str]:
     return devices
 
 
+def _sha256_file_cancellable(
+    path: Path,
+    cancel_event: threading.Event | None = None,
+    cancel_message: str = "任务已取消",
+) -> str:
+    hasher = hashlib.sha256()
+    with path.open("rb") as fh:
+        while chunk := fh.read(512 * 1024):
+            if cancel_event is not None and cancel_event.is_set():
+                raise JobCancelledError(cancel_message)
+            hasher.update(chunk)
+    return hasher.hexdigest().lower()
+
+
+def _parse_content_range_header(header_val: str) -> tuple[int, int, int] | None:
+    m = _CONTENT_RANGE_RE.match((header_val or "").strip())
+    if not m:
+        return None
+    start = int(m.group(1))
+    end = int(m.group(2))
+    total = int(m.group(3)) if m.group(3).isdigit() else 0
+    return (start, end, total)
+
+
 def stream_download_verified(
     url: str,
     dest_path: Path,
@@ -1446,26 +1607,60 @@ def stream_download_verified(
     attempts: int = 1,
     cancel_event: threading.Event | None = None,
     cancel_message: str = "任务已取消",
+    on_start: Callable[[int, int], None] | None = None,
     on_progress: Callable[[int, int], None] | None = None,
+    on_verifying: Callable[[], None] | None = None,
     on_mismatch: Callable[[str, str], Exception] | None = None,
     on_incomplete: Callable[[int, int], Exception] | None = None,
     on_failed: Callable[[Exception], Exception] | None = None,
     on_retry: Callable[[int, int], None] | None = None,
     retry_non_app_only: bool = False,
 ) -> Path:
-    """Download `url` atomically via a sibling `.part` file with optional SHA-256 and size checks."""
+    """Download `url` atomically via a sibling `.part` file with HTTP Range resume and SHA-256 checks."""
     dest = Path(dest_path)
     dest.parent.mkdir(parents=True, exist_ok=True)
     part = dest.with_name(f".{dest.name}.part")
     exp_sha = expected_sha256.strip().lower()
     last_err: Exception | None = None
 
-    for attempt in range(max(1, attempts)):
+    def _cleanup_empty_part() -> None:
+        try:
+            if part.is_file() and part.stat().st_size == 0:
+                part.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+    max_attempts = max(1, attempts)
+    attempt = 0
+    retried_after_corrupt_resume = False
+
+    while attempt < max_attempts:
         if cancel_event is not None and cancel_event.is_set():
             raise JobCancelledError(cancel_message)
-        part.unlink(missing_ok=True)
+        try:
+            existing = int(part.stat().st_size) if part.is_file() else 0
+        except OSError:
+            existing = 0
+        if expected_bytes > 0 and existing > expected_bytes:
+            part.unlink(missing_ok=True)
+            existing = 0
+
+        # If a full-length `.part` already exists from an earlier interrupted verify/rename, validate directly.
+        if expected_bytes > 0 and existing == expected_bytes:
+            if not exp_sha:
+                replace_atomically(part, dest)
+                return dest
+            if on_verifying is not None:
+                on_verifying()
+            if _sha256_file_cancellable(part, cancel_event, cancel_message) == exp_sha:
+                replace_atomically(part, dest)
+                return dest
+            part.unlink(missing_ok=True)
+            existing = 0
+
         hasher = hashlib.sha256()
-        downloaded = 0
+        downloaded = existing
+        resumed = False
         try:
             owned = client is None
             if owned:
@@ -1474,58 +1669,123 @@ def stream_download_verified(
             else:
                 active_client = client
             try:
-                with active_client.stream("GET", url) as resp:
-                    resp.raise_for_status()
-                    total = int(resp.headers.get("Content-Length") or 0)
-                    with part.open("wb") as fh:
-                        for chunk in resp.iter_bytes(chunk_size=512 * 1024):
-                            if cancel_event is not None and cancel_event.is_set():
-                                raise JobCancelledError(cancel_message)
-                            fh.write(chunk)
-                            hasher.update(chunk)
-                            downloaded += len(chunk)
-                            if on_progress is not None:
-                                on_progress(downloaded, total)
-                        fh.flush()
-                        os.fsync(fh.fileno())
+                reset_416_used = False
+                while True:
+                    if cancel_event is not None and cancel_event.is_set():
+                        raise JobCancelledError(cancel_message)
+                    req_headers = {"Range": f"bytes={existing}-"} if existing > 0 else {}
+                    with active_client.stream("GET", url, headers=req_headers) as resp:
+                        if resp.status_code == 416 and existing > 0 and not reset_416_used:
+                            reset_416_used = True
+                            part.unlink(missing_ok=True)
+                            existing = 0
+                            downloaded = 0
+                            resumed = False
+                            hasher = hashlib.sha256()
+                            continue
+                        resp.raise_for_status()
+                        if existing > 0 and resp.status_code == 206:
+                            parsed_cr = _parse_content_range_header(resp.headers.get("Content-Range", ""))
+                            if parsed_cr is None or parsed_cr[0] != existing:
+                                part.unlink(missing_ok=True)
+                                raise ValueError(
+                                    f"服务端返回异常 Content-Range 响应头：{resp.headers.get('Content-Range', '')!r}"
+                                )
+                            cr_total = parsed_cr[2]
+                            clen = int(resp.headers.get("Content-Length") or 0)
+                            total = cr_total or ((existing + clen) if clen > 0 else expected_bytes)
+                            file_mode = "ab"
+                            downloaded = existing
+                            resumed = True
+                        else:
+                            existing = 0
+                            downloaded = 0
+                            resumed = False
+                            hasher = hashlib.sha256()
+                            file_mode = "wb"
+                            total = int(resp.headers.get("Content-Length") or 0) or expected_bytes
+
+                        if on_start is not None:
+                            on_start(total, existing)
+                        before_downloaded = downloaded
+                        with part.open(file_mode) as fh:
+                            for chunk in resp.iter_bytes(chunk_size=64 * 1024):
+                                if cancel_event is not None and cancel_event.is_set():
+                                    raise JobCancelledError(cancel_message)
+                                fh.write(chunk)
+                                if not resumed:
+                                    hasher.update(chunk)
+                                downloaded += len(chunk)
+                                if on_progress is not None:
+                                    on_progress(downloaded, total)
+                            fh.flush()
+                            os.fsync(fh.fileno())
+                        target_total = expected_bytes or total
+                        if (
+                            resp.status_code == 206
+                            and target_total > 0
+                            and downloaded < target_total
+                            and downloaded > before_downloaded
+                        ):
+                            existing = downloaded
+                            continue
+                        break
             finally:
                 if owned:
                     active_client.close()
 
-            actual_sha = hasher.hexdigest().lower()
-            if exp_sha and actual_sha != exp_sha:
-                raise (
-                    on_mismatch(exp_sha, actual_sha)
-                    if on_mismatch is not None
-                    else ValueError(f"SHA-256 校验失败（期望 {exp_sha[:12]}，实际 {actual_sha[:12]}）")
-                )
             if expected_bytes > 0 and downloaded != expected_bytes:
+                part.unlink(missing_ok=True)
                 raise (
                     on_incomplete(downloaded, expected_bytes)
                     if on_incomplete is not None
                     else ValueError(f"下载大小异常（{downloaded} / {expected_bytes} 字节）")
                 )
             if expected_bytes == 0 and on_incomplete is not None and downloaded <= 0:
+                part.unlink(missing_ok=True)
                 raise on_incomplete(downloaded, expected_bytes)
+
+            if exp_sha:
+                if resumed:
+                    if on_verifying is not None:
+                        on_verifying()
+                    actual_sha = _sha256_file_cancellable(part, cancel_event, cancel_message)
+                else:
+                    actual_sha = hasher.hexdigest().lower()
+                if actual_sha != exp_sha:
+                    part.unlink(missing_ok=True)
+                    if resumed and not retried_after_corrupt_resume:
+                        # A stale/corrupt `.part` prefix caused hash mismatch; perform one clean download from 0.
+                        retried_after_corrupt_resume = True
+                        if on_retry is not None:
+                            on_retry(min(attempt + 2, max_attempts), max_attempts)
+                        continue
+                    raise (
+                        on_mismatch(exp_sha, actual_sha)
+                        if on_mismatch is not None
+                        else ValueError(f"SHA-256 校验失败（期望 {exp_sha[:12]}，实际 {actual_sha[:12]}）")
+                    )
+
             replace_atomically(part, dest)
             return dest
         except JobCancelledError:
-            part.unlink(missing_ok=True)
+            _cleanup_empty_part()
             raise
         except AppError as exc:
-            part.unlink(missing_ok=True)
+            _cleanup_empty_part()
             if retry_non_app_only:
                 raise
             last_err = exc
         except Exception as exc:
-            part.unlink(missing_ok=True)
-            if attempts <= 1 and on_failed is None:
+            _cleanup_empty_part()
+            if max_attempts <= 1 and on_failed is None:
                 raise
             last_err = exc
-        if attempt + 1 < attempts:
+        attempt += 1
+        if attempt < max_attempts:
             if on_retry is not None:
-                on_retry(attempt + 2, max(1, attempts))
-            time.sleep(1.5 * (attempt + 1))
+                on_retry(attempt + 1, max_attempts)
+            time.sleep(1.5 * attempt)
 
     assert last_err is not None
     if on_failed is not None:
@@ -1540,6 +1800,7 @@ def _download_verified_zip(
     expected_sha256: str,
     *,
     label: str,
+    offline_hint: str = "",
     cancel_event: threading.Event | None = None,
     on_status: Callable[[str], None] | None = None,
 ) -> None:
@@ -1548,6 +1809,7 @@ def _download_verified_zip(
     def _progress(downloaded: int, total: int) -> None:
         prog.update(done_bytes=downloaded, total_bytes=total)
 
+    hint_suffix = f"（{offline_hint}）" if offline_hint else ""
     stream_download_verified(
         url,
         dest_zip,
@@ -1555,13 +1817,18 @@ def _download_verified_zip(
         expected_sha256=expected_sha256,
         attempts=3,
         cancel_event=cancel_event,
+        on_start=prog.on_attempt_start,
         on_progress=_progress,
+        on_verifying=prog.emit_verifying,
         on_retry=prog.emit_retry,
         on_mismatch=lambda exp, act: AppError(
             "RUNTIME_CHECKSUM_MISMATCH",
             f"{label} SHA-256 校验不匹配（期望 {exp[:12]}...，实际 {act[:12]}...）",
         ),
-        on_failed=lambda exc: AppError("RUNTIME_DOWNLOAD_FAILED", f"下载 {label} 失败：{exc}"),
+        on_failed=lambda exc: AppError(
+            "RUNTIME_DOWNLOAD_FAILED",
+            f"下载 {label} 失败：{exc}{hint_suffix}",
+        ),
     )
     prog.emit_done(verified=True)
 
@@ -1647,10 +1914,49 @@ def ensure_llama_runtime(
         _RUNTIME_INSTALLING = True
 
     stage_root = paths.models_dir / "runtime" / f".stage-llama-{os.getpid()}-{int(time.time())}"
+    download_dir = paths.models_dir / "runtime" / ".downloads"
+    lock_path = paths.models_dir / "runtime" / ".runtime-install.lock"
     backup_dir: Path | None = None
+    offline_runtime_hint = (
+        f"可手动下载 {spec.archive_name} 与 {spec.cudart_name} 解压至 models/runtime/llama-cpp/"
+        if spec.cudart_name
+        else f"可手动下载 {spec.archive_name} 解压至 models/runtime/llama-cpp/"
+    )
+    from filelock import FileLock, Timeout as FileLockTimeout
+
+    proc_lock: FileLock | None = None
+    proc_lock_acquired = False
+    waited_proc_lock = False
     try:
+        lock_path.parent.mkdir(parents=True, exist_ok=True)
+        proc_lock = FileLock(str(lock_path))
+        while True:
+            if cancel_event is not None and cancel_event.is_set():
+                raise JobCancelledError("任务已取消")
+            try:
+                proc_lock.acquire(timeout=0.25)
+                proc_lock_acquired = True
+                break
+            except FileLockTimeout:
+                if not waited_proc_lock and on_status is not None:
+                    waited_proc_lock = True
+                    on_status(f"另一进程正在准备本地 {backend_label} 推理运行库，等待完成...")
+
+        # Re-check under the cross-process lock in case another process finished installing.
+        reason = _runtime_missing_reason(
+            runtime_dir,
+            backend=spec.backend,
+            require_ggml_dlls=require_ggml_dlls,
+        )
+        if reason is None:
+            return runtime_dir
+
         stage_extract = stage_root / "extracted"
         stage_extract.mkdir(parents=True, exist_ok=True)
+        download_dir.mkdir(parents=True, exist_ok=True)
+
+        core_zip = download_dir / spec.archive_name
+        cudart_zip = download_dir / spec.cudart_name if spec.cudart_name else None
 
         with build_sync_http_client(snapshot, timeout_s=120.0) as client:
             if spec.backend == "cuda" and reason == "missing_cudart" and runtime_dir.is_dir():
@@ -1659,18 +1965,22 @@ def ensure_llama_runtime(
                     if item.is_file():
                         shutil.copy2(item, stage_extract / item.name)
             else:
-                core_zip = stage_root / spec.archive_name
-                _download_verified_zip(
-                    client,
-                    spec.archive_url,
-                    core_zip,
-                    spec.archive_sha256,
-                    label=f"{backend_label} 推理引擎",
-                    cancel_event=cancel_event,
-                    on_status=on_status,
+                core_cached = (
+                    core_zip.is_file()
+                    and _sha256_file_cancellable(core_zip, cancel_event, "任务已取消") == spec.archive_sha256.lower()
                 )
+                if not core_cached:
+                    _download_verified_zip(
+                        client,
+                        spec.archive_url,
+                        core_zip,
+                        spec.archive_sha256,
+                        label=f"{backend_label} 推理引擎",
+                        offline_hint=offline_runtime_hint,
+                        cancel_event=cancel_event,
+                        on_status=on_status,
+                    )
                 _extract_zip_flat_or_safe(core_zip, stage_extract)
-                core_zip.unlink(missing_ok=True)
 
                 # Reuse existing CUDA 13 cudart DLLs on version upgrades when available.
                 if (
@@ -1687,20 +1997,35 @@ def ensure_llama_runtime(
                 spec.backend == "cuda"
                 and os.name == "nt"
                 and spec.cudart_url
+                and cudart_zip is not None
                 and not (stage_extract / REQUIRED_CUDA_DLL).is_file()
             ):
-                cudart_zip = stage_root / spec.cudart_name
-                _download_verified_zip(
-                    client,
-                    spec.cudart_url,
-                    cudart_zip,
-                    spec.cudart_sha256,
-                    label="CUDA 运行库 (cudart)",
-                    cancel_event=cancel_event,
-                    on_status=on_status,
+                cudart_cached = (
+                    cudart_zip.is_file()
+                    and _sha256_file_cancellable(cudart_zip, cancel_event, "任务已取消") == spec.cudart_sha256.lower()
                 )
+                if not cudart_cached:
+                    _download_verified_zip(
+                        client,
+                        spec.cudart_url,
+                        cudart_zip,
+                        spec.cudart_sha256,
+                        label="CUDA 运行库 (cudart)",
+                        offline_hint=offline_runtime_hint,
+                        cancel_event=cancel_event,
+                        on_status=on_status,
+                    )
                 _extract_zip_flat_or_safe(cudart_zip, stage_extract)
-                cudart_zip.unlink(missing_ok=True)
+
+        # Clean downloaded archives only after all required zips succeeded & extracted.
+        core_zip.unlink(missing_ok=True)
+        if cudart_zip is not None:
+            cudart_zip.unlink(missing_ok=True)
+        try:
+            if download_dir.is_dir() and not any(download_dir.iterdir()):
+                download_dir.rmdir()
+        except OSError:
+            pass
 
         exe = _server_exe_in_dir(stage_extract)
         if exe is None:
@@ -1752,6 +2077,11 @@ def ensure_llama_runtime(
             shutil.rmtree(backup_dir, ignore_errors=True)
         return runtime_dir
     finally:
+        if proc_lock_acquired and proc_lock is not None:
+            try:
+                proc_lock.release()
+            except OSError:
+                pass
         shutil.rmtree(stage_root, ignore_errors=True)
         with _RUNTIME_LOCK:
             _RUNTIME_INSTALLING = False

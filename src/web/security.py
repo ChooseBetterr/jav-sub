@@ -227,21 +227,33 @@ def reveal_in_folder(target_path: Path) -> None:
     subprocess.Popen(["xdg-open", str(folder)], close_fds=True)
 
 
-def scan_video_folder(folder: Path, *, max_depth: int = 4, limit: int = 500) -> list[str]:
+MAX_BATCH_VIDEO_PATHS = 2000
+MAX_FOLDER_SCAN_DEPTH = 8
+
+
+def scan_video_folder_with_status(
+    folder: Path,
+    *,
+    max_depth: int = MAX_FOLDER_SCAN_DEPTH,
+    limit: int = MAX_BATCH_VIDEO_PATHS,
+) -> tuple[list[str], bool]:
     root = Path(folder).expanduser().resolve()
     if not root.is_dir():
         raise FileNotFoundError(f"文件夹不存在：{root}")
+    eff_limit = max(1, int(limit))
     found: list[Path] = []
+    truncated = False
 
     def _walk(curr: Path, depth: int) -> None:
-        if depth > max_depth or len(found) >= limit:
+        nonlocal truncated
+        if depth > max_depth or truncated:
             return
         try:
             entries = sorted(curr.iterdir(), key=lambda p: p.name.lower())
         except OSError:
             return
         for entry in entries:
-            if len(found) >= limit:
+            if truncated:
                 return
             if entry.name.startswith("."):
                 continue
@@ -250,10 +262,23 @@ def scan_video_folder(folder: Path, *, max_depth: int = 4, limit: int = 500) -> 
                     continue
                 _walk(entry, depth + 1)
             elif entry.is_file() and entry.suffix.lower() in VIDEO_EXTENSIONS:
+                if len(found) >= eff_limit:
+                    truncated = True
+                    return
                 found.append(entry.resolve())
 
     _walk(root, 0)
-    return [str(p) for p in found]
+    return ([str(p) for p in found], truncated)
+
+
+def scan_video_folder(
+    folder: Path,
+    *,
+    max_depth: int = MAX_FOLDER_SCAN_DEPTH,
+    limit: int = MAX_BATCH_VIDEO_PATHS,
+) -> list[str]:
+    paths, _ = scan_video_folder_with_status(folder, max_depth=max_depth, limit=limit)
+    return paths
 
 
 def pick_native_videos() -> list[str]:
@@ -313,17 +338,33 @@ def pick_native_directory(title: str = "选择文件夹") -> str:
     return str(Path(selected).resolve()) if selected else ""
 
 
-def pick_native_folder() -> list[str]:
+def pick_native_folder_with_status(
+    *,
+    max_depth: int = MAX_FOLDER_SCAN_DEPTH,
+    limit: int = MAX_BATCH_VIDEO_PATHS,
+) -> tuple[list[str], bool]:
     selected = pick_native_directory("选择包含视频文件的文件夹")
     if not selected:
-        return []
-    return scan_video_folder(Path(selected))
+        return ([], False)
+    return scan_video_folder_with_status(Path(selected), max_depth=max_depth, limit=limit)
 
 
-def resolve_dropped_video_paths(raw_paths: list[str]) -> list[str]:
-    """Expand dropped files (video or `.srt`) and folders (video only) into resolved paths."""
+def pick_native_folder() -> list[str]:
+    paths, _ = pick_native_folder_with_status()
+    return paths
+
+
+def resolve_dropped_video_paths_with_status(
+    raw_paths: list[str],
+    *,
+    max_depth: int = MAX_FOLDER_SCAN_DEPTH,
+    limit: int = MAX_BATCH_VIDEO_PATHS,
+) -> tuple[list[str], bool]:
+    """Expand dropped files (video or `.srt`) and folders (video only) into resolved paths up to `limit`."""
+    eff_limit = max(1, int(limit))
     found: list[str] = []
     seen: set[str] = set()
+    truncated = False
     for raw in raw_paths:
         text = str(raw or "").strip()
         if not text:
@@ -332,16 +373,33 @@ def resolve_dropped_video_paths(raw_paths: list[str]) -> list[str]:
             p = Path(text).expanduser().resolve()
         except OSError:
             continue
-        candidates: list[str]
         if p.is_dir():
-            candidates = scan_video_folder(p)
+            candidates, folder_truncated = scan_video_folder_with_status(
+                p,
+                max_depth=max_depth,
+                limit=eff_limit,
+            )
+            if folder_truncated:
+                truncated = True
         elif p.is_file() and p.suffix.lower() in INPUT_EXTENSIONS:
             candidates = [str(p)]
         else:
             continue
         for item in candidates:
             key = item.lower()
-            if key not in seen:
-                seen.add(key)
-                found.append(item)
-    return found
+            if key in seen:
+                continue
+            if len(found) >= eff_limit:
+                truncated = True
+                break
+            seen.add(key)
+            found.append(item)
+        if truncated and len(found) >= eff_limit:
+            break
+    return (found, truncated)
+
+
+def resolve_dropped_video_paths(raw_paths: list[str]) -> list[str]:
+    """Expand dropped files (video or `.srt`) and folders (video only) into resolved paths."""
+    paths, _ = resolve_dropped_video_paths_with_status(raw_paths)
+    return paths

@@ -697,49 +697,62 @@ export function renderJobsView(state, onRefreshNeeded, handlers = {}) {
     }
     const { title, metaTag, pill, bar, detail, actions } = card._refs;
 
-    title.title = job.video_path || job.video_name || '';
-    title.textContent = job.video_name || job.id;
-    metaTag.textContent = formatJobMetaLabel(job);
-
-    pill.className = `status-pill ${job.status}`;
-    pill.textContent = STATUS_TEXT[job.status] || job.status;
-
+    const titleText = job.video_name || job.id;
+    const titlePath = job.video_path || job.video_name || '';
+    const metaLabel = formatJobMetaLabel(job);
+    const pillText = STATUS_TEXT[job.status] || job.status;
     const pct = job.status === 'done' ? 100 : Math.max(0, Math.min(100, Number(job.progress || 0)));
     const isIndeterminate = job.status === 'cancelling' || (job.status === 'running' && pct < 2);
     const barTone = job.status === 'done' ? 'done' : job.status === 'failed' ? 'failed' : '';
-    bar.className = `progress-bar ${barTone}${isIndeterminate ? ' is-indeterminate' : ''}`.trim();
-    bar.style.width = isIndeterminate ? '100%' : `${pct}%`;
-
     const isError = job.status === 'failed' || job.status === 'export_failed';
-    detail.classList.toggle('error-text', isError);
+
+    let detailText;
     if (isError) {
-      detail.textContent = job.error || '处理失败';
+      detailText = job.error || '处理失败';
     } else if (job.status === 'done') {
       const cues = job.subtitle_cue_count !== null && job.subtitle_cue_count !== undefined ? ` · 共 ${job.subtitle_cue_count} 条字幕` : '';
-      detail.textContent = `已完成${cues} · 耗时 ${formatDuration(job.duration_s)}`;
+      detailText = `已完成${cues} · 耗时 ${formatDuration(job.duration_s)}`;
     } else if (job.status === 'cancelling') {
-      detail.textContent = '正在安全停止当前阶段...';
+      detailText = '正在安全停止当前阶段...';
     } else if (job.status === 'paused') {
-      detail.textContent =
+      detailText =
         pct > 0 ? `已暂停 · ${Math.round(pct)}% · 恢复后自动复用已完成缓存` : '已暂停 · 恢复后自动复用已完成缓存';
     } else if (job.status === 'running' && pct > 0) {
       const label = job.stage_label || STATUS_TEXT[job.status] || '';
-      detail.textContent = `${label} · ${Math.round(pct)}%`;
+      detailText = `${label} · ${Math.round(pct)}%`;
     } else {
-      detail.textContent = job.stage_label || STATUS_TEXT[job.status] || '';
+      detailText = job.stage_label || STATUS_TEXT[job.status] || '';
     }
 
     const isFirstPending = job.id === firstPendingId;
     const srtSrc = isSrtSourceJob(job);
     const actionKey = `${job.status}:${isFirstPending ? '1' : '0'}:${job.mode || ''}:${job.target_lang || ''}:${job.archive_available ? '1' : '0'}:${job.archive_has_translation ? '1' : '0'}:${srtSrc ? '1' : '0'}`;
-    if (card.dataset.renderedStatus !== actionKey) {
-      populateJobActions(actions, job, onRefreshNeeded, {
-        isFirstPending,
-        onOpenSaveAs: handlers.onOpenSaveAs,
-        onOpenMux: handlers.onOpenMux,
-        onRetranslate: handlers.onRetranslate,
-      });
-      card.dataset.renderedStatus = actionKey;
+    const renderKey = `${titlePath}\u0000${titleText}\u0000${metaLabel}\u0000${job.status}\u0000${pct}\u0000${isIndeterminate ? '1' : '0'}\u0000${barTone}\u0000${isError ? '1' : '0'}\u0000${detailText}\u0000${actionKey}`;
+
+    if (card.dataset.renderKey !== renderKey) {
+      title.title = titlePath;
+      title.textContent = titleText;
+      metaTag.textContent = metaLabel;
+
+      pill.className = `status-pill ${job.status}`;
+      pill.textContent = pillText;
+
+      bar.className = `progress-bar ${barTone}${isIndeterminate ? ' is-indeterminate' : ''}`.trim();
+      bar.style.width = isIndeterminate ? '100%' : `${pct}%`;
+
+      detail.classList.toggle('error-text', isError);
+      detail.textContent = detailText;
+
+      if (card.dataset.renderedStatus !== actionKey) {
+        populateJobActions(actions, job, onRefreshNeeded, {
+          isFirstPending,
+          onOpenSaveAs: handlers.onOpenSaveAs,
+          onOpenMux: handlers.onOpenMux,
+          onRetranslate: handlers.onRetranslate,
+        });
+        card.dataset.renderedStatus = actionKey;
+      }
+      card.dataset.renderKey = renderKey;
     }
 
     const currentAtIdx = listEl.children[i];

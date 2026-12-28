@@ -2463,3 +2463,638 @@ def test_raw_pcm16_ultralong_selection_disk_check_fs_cap_and_loader(
         media_mod.load_wav_16k_float32(pcm_out, start_frame=123, end_frame=4567),
         media_mod.load_wav_16k_float32(wav_ref, start_frame=123, end_frame=4567),
     )
+
+
+def test_cn_mirror_hf_endpoint_precedence_range_resume_modelscope_and_bootstrap(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    import hashlib
+    import io
+    import threading
+    import zipfile
+    import httpx
+    import bootstrap
+    import core.hub as hub_mod
+    from core.errors import AppError, JobCancelledError
+    from core.settings import CN_DEFAULT_HF_ENDPOINT, DEFAULT_HF_ENDPOINT, SettingsManager
+
+    ws = WorkspacePaths(tmp_path / "cn_mirror_ws")
+    ws.ensure_runtime_dirs()
+    mgr = SettingsManager(ws)
+
+    # 1. CN_MIRROR_ENABLED vs explicit HF_ENDPOINT priority.
+    assert mgr.current().cn_mirror_enabled is False
+    assert mgr.current().hf_endpoint == DEFAULT_HF_ENDPOINT
+
+    snap_cn = mgr.save({"CN_MIRROR_ENABLED": "1"})
+    assert snap_cn.cn_mirror_enabled is True
+    assert snap_cn.hf_endpoint == CN_DEFAULT_HF_ENDPOINT
+
+    snap_override = mgr.save({"CN_MIRROR_ENABLED": "1", "HF_ENDPOINT": "https://mirror.example.org/"})
+    assert snap_override.hf_endpoint == "https://mirror.example.org"
+
+    # Reset back to CN mirror without manual override.
+    snap_cn = mgr.save({"CN_MIRROR_ENABLED": "1", "HF_ENDPOINT": ""})
+    assert snap_cn.hf_endpoint == CN_DEFAULT_HF_ENDPOINT
+
+    # 2. True HTTP Range resume in `stream_download_verified`:
+    #    (a) Mid-stream drop preserves `.part`, retry sends `Range: bytes=N-` and completes on 206.
+    monkeypatch.setattr(hub_mod.time, "sleep", lambda _s: None)
+    first_chunk_len = 70 * 1024
+    full_blob = (b"A" * first_chunk_len) + (b"B" * (30 * 1024))
+    full_sha = hashlib.sha256(full_blob).hexdigest()
+    seen_ranges: list[str] = []
+    drop_once = [True]
+
+    class _DroppingStream(httpx.SyncByteStream):
+        def __iter__(self):
+            yield full_blob[:first_chunk_len]
+            raise httpx.ReadError("simulated mid-stream reset")
+
+    def _range_handler(req: httpx.Request) -> httpx.Response:
+        rng = req.headers.get("Range", "")
+        seen_ranges.append(rng)
+        if not rng and drop_once[0]:
+            drop_once[0] = False
+            return httpx.Response(
+                200,
+                headers={"Content-Length": str(len(full_blob))},
+                stream=_DroppingStream(),
+            )
+        if rng.startswith("bytes="):
+            start = int(rng.split("=", 1)[1].split("-", 1)[0])
+            chunk = full_blob[start:]
+            return httpx.Response(
+                206,
+                headers={
+                    "Content-Range": f"bytes {start}-{len(full_blob) - 1}/{len(full_blob)}",
+                    "Content-Length": str(len(chunk)),
+                },
+                content=chunk,
+            )
+        return httpx.Response(200, headers={"Content-Length": str(len(full_blob))}, content=full_blob)
+
+    dest_resume = tmp_path / "resumed.bin"
+    verifying_calls = [0]
+    with httpx.Client(transport=httpx.MockTransport(_range_handler)) as client:
+        hub_mod.stream_download_verified(
+            "https://mock.local/resumed.bin",
+            dest_resume,
+            client=client,
+            expected_sha256=full_sha,
+            expected_bytes=len(full_blob),
+            attempts=3,
+            on_verifying=lambda: verifying_calls.__setitem__(0, verifying_calls[0] + 1),
+        )
+    assert dest_resume.read_bytes() == full_blob
+    assert seen_ranges == ["", f"bytes={64 * 1024}-"]
+    assert verifying_calls[0] == 1
+    assert not dest_resume.with_name(f".{dest_resume.name}.part").exists()
+
+    #    (b) Server ignoring Range (200) cleanly overwrites from 0 without doubling file.
+    dest_200 = tmp_path / "ignore_range.bin"
+    dest_200.with_name(f".{dest_200.name}.part").write_bytes(full_blob[:120])
+    with httpx.Client(
+        transport=httpx.MockTransport(
+            lambda _r: httpx.Response(200, headers={"Content-Length": str(len(full_blob))}, content=full_blob)
+        )
+    ) as client:
+        hub_mod.stream_download_verified(
+            "https://mock.local/ignore_range.bin",
+            dest_200,
+            client=client,
+            expected_sha256=full_sha,
+            expected_bytes=len(full_blob),
+            attempts=2,
+        )
+    assert dest_200.read_bytes() == full_blob
+
+    #    (c) HTTP 416 resets `.part` and downloads cleanly in the same attempt.
+    dest_416 = tmp_path / "range_416.bin"
+    dest_416.with_name(f".{dest_416.name}.part").write_bytes(b"stale-prefix")
+    seen_416: list[str] = []
+
+    def _handler_416(req: httpx.Request) -> httpx.Response:
+        rng = req.headers.get("Range", "")
+        seen_416.append(rng)
+        if rng:
+            return httpx.Response(416)
+        return httpx.Response(200, headers={"Content-Length": str(len(full_blob))}, content=full_blob)
+
+    with httpx.Client(transport=httpx.MockTransport(_handler_416)) as client:
+        hub_mod.stream_download_verified(
+            "https://mock.local/range_416.bin",
+            dest_416,
+            client=client,
+            expected_sha256=full_sha,
+            expected_bytes=len(full_blob),
+            attempts=1,
+        )
+    assert dest_416.read_bytes() == full_blob
+    assert seen_416 == ["bytes=12-", ""]
+
+    #    (d) Full-length corrupt `.part` fails hash check, gets unlinked, and re-downloads cleanly.
+    dest_corrupt_part = tmp_path / "corrupt_part.bin"
+    dest_corrupt_part.with_name(f".{dest_corrupt_part.name}.part").write_bytes(b"X" * len(full_blob))
+    with httpx.Client(
+        transport=httpx.MockTransport(
+            lambda _r: httpx.Response(200, headers={"Content-Length": str(len(full_blob))}, content=full_blob)
+        )
+    ) as client:
+        hub_mod.stream_download_verified(
+            "https://mock.local/corrupt_part.bin",
+            dest_corrupt_part,
+            client=client,
+            expected_sha256=full_sha,
+            expected_bytes=len(full_blob),
+            attempts=1,
+        )
+    assert dest_corrupt_part.read_bytes() == full_blob
+
+    #    (e) Cancellation mid-stream keeps non-empty `.part` so subsequent resume succeeds.
+    dest_cancel = tmp_path / "cancel_resume.bin"
+    cancel_ev = threading.Event()
+
+    class _CancelMidStream(httpx.SyncByteStream):
+        def __iter__(self):
+            yield full_blob[:first_chunk_len]
+            cancel_ev.set()
+            yield full_blob[first_chunk_len:]
+
+    with httpx.Client(
+        transport=httpx.MockTransport(
+            lambda _r: httpx.Response(
+                200,
+                headers={"Content-Length": str(len(full_blob))},
+                stream=_CancelMidStream(),
+            )
+        )
+    ) as client:
+        with pytest.raises(JobCancelledError):
+            hub_mod.stream_download_verified(
+                "https://mock.local/cancel_resume.bin",
+                dest_cancel,
+                client=client,
+                expected_sha256=full_sha,
+                expected_bytes=len(full_blob),
+                attempts=1,
+                cancel_event=cancel_ev,
+            )
+    kept_part = dest_cancel.with_name(f".{dest_cancel.name}.part")
+    assert kept_part.is_file() and kept_part.stat().st_size == 64 * 1024
+
+    #    (f) Corrupted `.part` prefix under `retry_non_app_only=True` auto-recovers with one clean fetch from 0.
+    dest_bad_prefix = tmp_path / "bad_prefix.bin"
+    dest_bad_prefix.with_name(f".{dest_bad_prefix.name}.part").write_bytes(b"Z" * 1024)
+    seen_bad_prefix_ranges: list[str] = []
+
+    def _bad_prefix_handler(req: httpx.Request) -> httpx.Response:
+        rng = req.headers.get("Range", "")
+        seen_bad_prefix_ranges.append(rng)
+        if rng.startswith("bytes="):
+            start = int(rng.split("=", 1)[1].split("-", 1)[0])
+            chunk = full_blob[start:]
+            return httpx.Response(
+                206,
+                headers={
+                    "Content-Range": f"bytes {start}-{len(full_blob) - 1}/{len(full_blob)}",
+                    "Content-Length": str(len(chunk)),
+                },
+                content=chunk,
+            )
+        return httpx.Response(200, headers={"Content-Length": str(len(full_blob))}, content=full_blob)
+
+    with httpx.Client(transport=httpx.MockTransport(_bad_prefix_handler)) as client:
+        hub_mod.stream_download_verified(
+            "https://mock.local/bad_prefix.bin",
+            dest_bad_prefix,
+            client=client,
+            expected_sha256=full_sha,
+            expected_bytes=len(full_blob),
+            attempts=2,
+            on_mismatch=lambda exp, act: AppError("MODEL_HASH_MISMATCH", f"mismatch {exp} != {act}"),
+            retry_non_app_only=True,
+        )
+    assert dest_bad_prefix.read_bytes() == full_blob
+    assert seen_bad_prefix_ranges == ["bytes=1024-", ""]
+
+    #    (g) Server returning chunked/partial valid 206 windows advances Range without discarding progress.
+    dest_chunked_206 = tmp_path / "chunked_206.bin"
+    dest_chunked_206.with_name(f".{dest_chunked_206.name}.part").write_bytes(full_blob[:20_000])
+    seen_chunked_ranges: list[str] = []
+
+    def _chunked_206_handler(req: httpx.Request) -> httpx.Response:
+        rng = req.headers.get("Range", "")
+        seen_chunked_ranges.append(rng)
+        assert rng.startswith("bytes=")
+        start = int(rng.split("=", 1)[1].split("-", 1)[0])
+        end = min(len(full_blob), start + 45_000)
+        chunk = full_blob[start:end]
+        return httpx.Response(
+            206,
+            headers={
+                "Content-Range": f"bytes {start}-{end - 1}/{len(full_blob)}",
+                "Content-Length": str(len(chunk)),
+            },
+            content=chunk,
+        )
+
+    with httpx.Client(transport=httpx.MockTransport(_chunked_206_handler)) as client:
+        hub_mod.stream_download_verified(
+            "https://mock.local/chunked_206.bin",
+            dest_chunked_206,
+            client=client,
+            expected_sha256=full_sha,
+            expected_bytes=len(full_blob),
+            attempts=1,
+        )
+    assert dest_chunked_206.read_bytes() == full_blob
+    assert seen_chunked_ranges == ["bytes=20000-", "bytes=65000-"]
+
+    #    (h) More than 64 valid 206 segments complete cleanly without losing progress.
+    dest_many_206 = tmp_path / "many_206.bin"
+    dest_many_206.with_name(f".{dest_many_206.name}.part").write_bytes(full_blob[:1000])
+    many_steps = [0]
+
+    def _many_206_handler(req: httpx.Request) -> httpx.Response:
+        rng = req.headers.get("Range", "")
+        assert rng.startswith("bytes=")
+        many_steps[0] += 1
+        start = int(rng.split("=", 1)[1].split("-", 1)[0])
+        end = min(len(full_blob), start + 1500)
+        chunk = full_blob[start:end]
+        return httpx.Response(
+            206,
+            headers={
+                "Content-Range": f"bytes {start}-{end - 1}/{len(full_blob)}",
+                "Content-Length": str(len(chunk)),
+            },
+            content=chunk,
+        )
+
+    with httpx.Client(transport=httpx.MockTransport(_many_206_handler)) as client:
+        hub_mod.stream_download_verified(
+            "https://mock.local/many_206.bin",
+            dest_many_206,
+            client=client,
+            expected_sha256=full_sha,
+            expected_bytes=len(full_blob),
+            attempts=1,
+        )
+    assert dest_many_206.read_bytes() == full_blob
+    assert many_steps[0] > 64
+
+    # 3. ModelScope direct download for Hy-MT3-7B-GGUF + automatic fallback to HF.
+    ms_blob = b"GGUF-HYMT3-TEST-WEIGHTS"
+    ms_sha = hashlib.sha256(ms_blob).hexdigest()
+    ms_urls: list[str] = []
+
+    def _ms_handler(req: httpx.Request) -> httpx.Response:
+        ms_urls.append(str(req.url))
+        if "/api/v1/models/Tencent-Hunyuan/Hy-MT3-7B-GGUF/repo/files" in str(req.url):
+            return httpx.Response(
+                200,
+                json={
+                    "Data": {
+                        "Files": [
+                            {
+                                "Name": "Hy-MT3-7B-Q4_K_M.gguf",
+                                "Revision": "77aa635be52a634a6f6429d9b4243c30ddbd0dba",
+                                "Sha256": ms_sha,
+                                "Size": len(ms_blob),
+                            }
+                        ]
+                    }
+                },
+            )
+        return httpx.Response(200, headers={"Content-Length": str(len(ms_blob))}, content=ms_blob)
+
+    monkeypatch.setattr(
+        hub_mod,
+        "build_sync_http_client",
+        lambda *_a, **_kw: httpx.Client(transport=httpx.MockTransport(_ms_handler)),
+    )
+    ms_paths = hub_mod.resolve_gguf_files(
+        ws,
+        snap_cn,
+        "tencent/Hy-MT3-7B-GGUF",
+        ("Hy-MT3-7B-Q4_K_M.gguf",),
+        file_labels=("本地翻译模型",),
+    )
+    assert len(ms_paths) == 1
+    assert ms_paths[0] == (ws.models_dir / "tencent-Hy-MT3-7B-GGUF" / "Hy-MT3-7B-Q4_K_M.gguf").resolve()
+    assert ms_paths[0].read_bytes() == ms_blob
+    assert any("resolve/77aa635be52a634a6f6429d9b4243c30ddbd0dba/Hy-MT3-7B-Q4_K_M.gguf" in u for u in ms_urls)
+
+    # Fallback to HuggingFace (`hf-mirror.com`) when ModelScope errors out.
+    import huggingface_hub
+
+    ws_fb = WorkspacePaths(tmp_path / "cn_mirror_fb_ws")
+    ws_fb.ensure_runtime_dirs()
+    hf_called: list[dict[str, Any]] = []
+    fb_file = tmp_path / "hf_fallback.gguf"
+    fb_file.write_bytes(b"hf-fallback-bytes")
+
+    def _fake_hf_download(**kw: Any) -> str:
+        hf_called.append(dict(kw))
+        return str(fb_file)
+
+    monkeypatch.setattr(
+        hub_mod,
+        "build_sync_http_client",
+        lambda *_a, **_kw: httpx.Client(transport=httpx.MockTransport(lambda _r: httpx.Response(503))),
+    )
+    monkeypatch.setattr(huggingface_hub, "hf_hub_download", _fake_hf_download)
+    fb_logs: list[str] = []
+    fb_paths = hub_mod.resolve_gguf_files(
+        ws_fb,
+        snap_cn,
+        "tencent/Hy-MT3-7B-GGUF",
+        ("Hy-MT3-7B-Q8_0.gguf",),
+        file_labels=("本地翻译模型",),
+        on_status=fb_logs.append,
+    )
+    assert fb_paths == [fb_file.resolve()]
+    assert len(hf_called) == 1 and hf_called[0]["endpoint"] == CN_DEFAULT_HF_ENDPOINT
+    assert hf_called[0].get("token") is False
+    assert any("回退 Hugging Face" in line for line in fb_logs)
+
+    # Incomplete ModelScope metadata (missing Sha256 / non-40-hex revision / zero size) must reject and fall back to HF.
+    ws_bad_meta = WorkspacePaths(tmp_path / "cn_mirror_bad_meta_ws")
+    ws_bad_meta.ensure_runtime_dirs()
+    hf_called.clear()
+    monkeypatch.setattr(
+        hub_mod,
+        "build_sync_http_client",
+        lambda *_a, **_kw: httpx.Client(
+            transport=httpx.MockTransport(
+                lambda _r: httpx.Response(
+                    200,
+                    json={
+                        "Data": {
+                            "Files": [
+                                {
+                                    "Name": "Hy-MT3-7B-Q4_K_M.gguf",
+                                    "Revision": "master",
+                                    "Sha256": "",
+                                    "Size": 0,
+                                }
+                            ]
+                        }
+                    },
+                )
+            )
+        ),
+    )
+    bad_meta_paths = hub_mod.resolve_gguf_files(
+        ws_bad_meta,
+        snap_cn,
+        "tencent/Hy-MT3-7B-GGUF",
+        ("Hy-MT3-7B-Q4_K_M.gguf",),
+    )
+    assert bad_meta_paths == [fb_file.resolve()]
+    assert len(hf_called) == 1 and hf_called[0].get("token") is False
+
+    # User-specified custom HF_ENDPOINT keeps default HF auth behavior (does NOT force token=False).
+    ws_custom_hf = WorkspacePaths(tmp_path / "custom_hf_ws")
+    ws_custom_hf.ensure_runtime_dirs()
+    hf_called.clear()
+    snap_custom = SettingsManager(ws_custom_hf).save(
+        {"CN_MIRROR_ENABLED": "1", "HF_ENDPOINT": "https://private-hf.example.org"}
+    )
+    hub_mod.resolve_gguf_files(ws_custom_hf, snap_custom, "org/custom-repo", ("m.gguf",))
+    assert len(hf_called) == 1
+    assert hf_called[0]["endpoint"] == "https://private-hf.example.org"
+    assert "token" not in hf_called[0]
+
+    # 4. `bootstrap.py`: first-run slow-probe mirror prompt, Tsinghua `uv` bootstrap, and hashed mirror sync.
+    boot_dir = tmp_path / "boot_mirror_dir"
+    boot_dir.mkdir(parents=True)
+
+    class _FakeStdin(io.StringIO):
+        def isatty(self) -> bool:
+            return True
+
+    monkeypatch.setattr(bootstrap, "http_get_bytes", lambda *_a, **_kw: (_ for _ in ()).throw(OSError("timeout")))
+    monkeypatch.setattr(bootstrap.sys, "stdin", _FakeStdin("m\n\n"))
+    picked_proxy, picked_mirror = bootstrap.maybe_prompt_first_run_proxy(boot_dir, yes=False)
+    assert picked_proxy == "" and picked_mirror is True
+    assert json.loads((boot_dir / "config" / "config.json").read_text(encoding="utf-8"))["CN_MIRROR_ENABLED"] == "1"
+
+    # Tsinghua PEP 691 JSON `uv` wheel bootstrap picks highest stable semver (0.14.0 over lexicographically later 0.9.9,
+    # skipping pre-releases and yanked files) and verifies SHA-256.
+    uv_buf = io.BytesIO()
+    with zipfile.ZipFile(uv_buf, "w") as zf:
+        zf.writestr("uv-0.14.0.data/scripts/uv.exe", b"FAKE-UV-0.14.0")
+    uv_whl = uv_buf.getvalue()
+    uv_whl_sha = hashlib.sha256(uv_whl).hexdigest()
+    uv_fetch_urls: list[str] = []
+
+    def _fake_http_get(url: str, **_kw: Any) -> bytes:
+        uv_fetch_urls.append(url)
+        if url == bootstrap.CN_PYPI_UV_SIMPLE_URL:
+            return json.dumps(
+                {
+                    "files": [
+                        {
+                            "filename": "uv-0.14.0-py3-none-win_amd64.whl",
+                            "url": "../../packages/uv-0.14.0-py3-none-win_amd64.whl",
+                            "hashes": {"sha256": uv_whl_sha},
+                        },
+                        {
+                            "filename": "uv-0.15.0rc1-py3-none-win_amd64.whl",
+                            "url": "../../packages/uv-0.15.0rc1-py3-none-win_amd64.whl",
+                            "hashes": {"sha256": "0" * 64},
+                        },
+                        {
+                            "filename": "uv-0.99.0-py3-none-win_amd64.whl",
+                            "url": "../../packages/uv-0.99.0-py3-none-win_amd64.whl",
+                            "hashes": {"sha256": "0" * 64},
+                            "yanked": True,
+                        },
+                        {
+                            "filename": "uv-0.9.9-py3-none-win_amd64.whl",
+                            "url": "../../packages/uv-0.9.9-py3-none-win_amd64.whl",
+                            "hashes": {"sha256": "1" * 64},
+                        },
+                    ]
+                }
+            ).encode("utf-8")
+        return uv_whl
+
+    monkeypatch.setattr(bootstrap.shutil, "which", lambda _name: None)
+    monkeypatch.setattr(bootstrap, "http_get_bytes", _fake_http_get)
+    bootstrapped_uv = bootstrap.find_or_bootstrap_uv(boot_dir, cn_mirror=True)
+    assert bootstrapped_uv == boot_dir / "bin" / "uv.exe"
+    assert bootstrapped_uv.read_bytes() == b"FAKE-UV-0.14.0"
+    assert uv_fetch_urls[0] == bootstrap.CN_PYPI_UV_SIMPLE_URL
+    assert uv_fetch_urls[1].endswith("uv-0.14.0-py3-none-win_amd64.whl")
+
+    # If downloading the wheel bytes from domestic mirror fails after index succeeds, fall back cleanly to official PyPI.
+    boot_fb_dir = tmp_path / "boot_uv_fb_dir"
+    boot_fb_dir.mkdir(parents=True)
+    fb_uv_urls: list[str] = []
+
+    def _fake_http_get_dl_fail(url: str, **_kw: Any) -> bytes:
+        fb_uv_urls.append(url)
+        if url == bootstrap.CN_PYPI_UV_SIMPLE_URL:
+            return json.dumps(
+                {
+                    "files": [
+                        {
+                            "filename": "uv-0.14.0-py3-none-win_amd64.whl",
+                            "url": "../../packages/uv-0.14.0-py3-none-win_amd64.whl",
+                            "hashes": {"sha256": uv_whl_sha},
+                        }
+                    ]
+                }
+            ).encode("utf-8")
+        if "tuna.tsinghua.edu.cn" in url:
+            raise OSError("simulated mirror wheel download timeout")
+        if url == bootstrap.PYPI_UV_JSON_URL:
+            return json.dumps(
+                {
+                    "urls": [
+                        {
+                            "filename": "uv-0.14.0-py3-none-win_amd64.whl",
+                            "url": "https://files.pythonhosted.org/packages/uv-0.14.0-py3-none-win_amd64.whl",
+                            "digests": {"sha256": uv_whl_sha},
+                        }
+                    ]
+                }
+            ).encode("utf-8")
+        return uv_whl
+
+    monkeypatch.setattr(bootstrap, "http_get_bytes", _fake_http_get_dl_fail)
+    boot_fb_uv = bootstrap.find_or_bootstrap_uv(boot_fb_dir, cn_mirror=True)
+    assert boot_fb_uv.read_bytes() == b"FAKE-UV-0.14.0"
+    assert bootstrap.PYPI_UV_JSON_URL in fb_uv_urls
+
+    # Missing SHA-256 or wheel missing uv.exe on domestic mirror must also fall back to official PyPI.
+    for mirror_case in ("missing_sha", "missing_exe"):
+        case_dir = tmp_path / f"boot_uv_{mirror_case}"
+        case_dir.mkdir(parents=True)
+        bad_zip_buf = io.BytesIO()
+        with zipfile.ZipFile(bad_zip_buf, "w") as zf:
+            zf.writestr("README.txt", b"no exe here")
+        bad_zip = bad_zip_buf.getvalue()
+        bad_zip_sha = hashlib.sha256(bad_zip).hexdigest()
+        case_urls: list[str] = []
+
+        def _case_http_get(
+            url: str,
+            *,
+            _case: str = mirror_case,
+            _urls: list[str] = case_urls,
+            _bad_zip: bytes = bad_zip,
+            _bad_sha: str = bad_zip_sha,
+            **_kw: Any,
+        ) -> bytes:
+            _urls.append(url)
+            if url == bootstrap.CN_PYPI_UV_SIMPLE_URL:
+                hashes = {} if _case == "missing_sha" else {"sha256": _bad_sha}
+                return json.dumps(
+                    {
+                        "files": [
+                            {
+                                "filename": "uv-0.14.0-py3-none-win_amd64.whl",
+                                "url": "../../packages/uv-0.14.0-py3-none-win_amd64.whl",
+                                "hashes": hashes,
+                            }
+                        ]
+                    }
+                ).encode("utf-8")
+            if "tuna.tsinghua.edu.cn" in url:
+                return _bad_zip
+            if url == bootstrap.PYPI_UV_JSON_URL:
+                return json.dumps(
+                    {
+                        "urls": [
+                            {
+                                "filename": "uv-0.14.0-py3-none-win_amd64.whl",
+                                "url": "https://files.pythonhosted.org/packages/uv-0.14.0-py3-none-win_amd64.whl",
+                                "digests": {"sha256": uv_whl_sha},
+                            }
+                        ]
+                    }
+                ).encode("utf-8")
+            return uv_whl
+
+        monkeypatch.setattr(bootstrap, "http_get_bytes", _case_http_get)
+        got_uv = bootstrap.find_or_bootstrap_uv(case_dir, cn_mirror=True)
+        assert got_uv.read_bytes() == b"FAKE-UV-0.14.0"
+        assert bootstrap.PYPI_UV_JSON_URL in case_urls
+
+    # `sync_environment(..., cn_mirror=True)` exports locked hashes, tries NJU -> npmmirror, and installs via Tsinghua.
+    sync_dir = tmp_path / "boot_sync_cn"
+    sync_dir.mkdir(parents=True)
+    (sync_dir / "pyproject.toml").write_text('[project]\nname = "jav-sub"\nversion = "1.1.16"\n', encoding="utf-8")
+    (sync_dir / "uv.lock").write_text("version = 1\n", encoding="utf-8")
+    seen_sync_calls: list[tuple[list[str], str]] = []
+    venv_attempts = [0]
+
+    class _RunRes:
+        def __init__(self, rc: int) -> None:
+            self.returncode = rc
+
+    def _fake_subproc_run(cmd: list[str], **kw: Any) -> _RunRes:
+        env = kw.get("env") or {}
+        seen_sync_calls.append((list(cmd), str(env.get("UV_PYTHON_INSTALL_MIRROR", ""))))
+        if len(cmd) >= 2 and cmd[1] == "export":
+            out_idx = cmd.index("-o") + 1
+            Path(cmd[out_idx]).write_text("idna==3.11 --hash=sha256:abc\n", encoding="utf-8")
+            return _RunRes(0)
+        if len(cmd) >= 2 and cmd[1] == "venv":
+            venv_attempts[0] += 1
+            if venv_attempts[0] == 1:
+                return _RunRes(1)  # Simulate NJU failure -> falls back to npmmirror
+            py = bootstrap.venv_python_exe(sync_dir)
+            py.parent.mkdir(parents=True, exist_ok=True)
+            py.write_bytes(b"py")
+            return _RunRes(0)
+        return _RunRes(0)
+
+    monkeypatch.setattr(bootstrap, "find_or_bootstrap_uv", lambda *_a, **_kw: Path("uv.exe"))
+    monkeypatch.setattr(bootstrap, "verify_venv_imports", lambda *_a, **_kw: (True, ""))
+    monkeypatch.setattr(bootstrap.subprocess, "run", _fake_subproc_run)
+    bootstrap.sync_environment(sync_dir, cn_mirror=True, yes=True)
+    assert seen_sync_calls[0][0][1:5] == ["export", "--frozen", "--no-dev", "--no-emit-project"]
+    assert seen_sync_calls[1][1] == bootstrap.CN_PYTHON_INSTALL_MIRRORS[0]
+    assert seen_sync_calls[2][1] == bootstrap.CN_PYTHON_INSTALL_MIRRORS[1]
+    pip_cmd = seen_sync_calls[3][0]
+    assert "--require-hashes" in pip_cmd
+    assert bootstrap.CN_PYPI_SIMPLE_URL in pip_cmd
+    assert "--no-cache" in pip_cmd
+
+    # 5. Offline hint appears on llama.cpp runtime download failure.
+    with pytest.raises(AppError) as rt_err:
+        with httpx.Client(transport=httpx.MockTransport(lambda _r: httpx.Response(503))) as client:
+            hub_mod._download_verified_zip(
+                client,
+                "https://mock.local/llama.zip",
+                tmp_path / "llama.zip",
+                "0" * 64,
+                label="CUDA 推理引擎",
+                offline_hint="可手动下载 llama-b12977.zip 解压至 models/runtime/llama-cpp/",
+            )
+    assert "models/runtime/llama-cpp/" in rt_err.value.user_message
+
+    # 6. Lock init failure inside `ensure_llama_runtime` must always reset `_RUNTIME_INSTALLING`.
+    import filelock
+
+    ws_lock_err = WorkspacePaths(tmp_path / "rt_lock_err_ws")
+    ws_lock_err.ensure_runtime_dirs()
+    snap_lock_err = SettingsManager(ws_lock_err).current()
+    monkeypatch.setattr(
+        hub_mod,
+        "select_runtime_spec",
+        lambda *_a, **_kw: (hub_mod.PINNED_VULKAN_RUNTIME, [object()]),
+    )
+    monkeypatch.setattr(
+        filelock,
+        "FileLock",
+        lambda *_a, **_kw: (_ for _ in ()).throw(PermissionError("simulated lock init denied")),
+    )
+    with pytest.raises(PermissionError, match="simulated lock init denied"):
+        hub_mod.ensure_llama_runtime(ws_lock_err, snap_lock_err)
+    assert hub_mod._RUNTIME_INSTALLING is False

@@ -149,7 +149,7 @@
 # 查看运行库、ASR 与本地翻译模型就绪状态
 .\jav-sub-cli.cmd models status --json
 
-# 显式预下载并校验运行库与模型（支持 --backend、--ja-only 与 --set 临时指定自定义模型）
+# 显式预下载并校验运行库与模型（支持 --backend、--ja-only 与 --set 临时指定自定义模型或 CN_MIRROR_ENABLED=1）
 .\jav-sub-cli.cmd models prepare --json
 
 # 扫描各存储分类与未在 config/config.json 中启用的模型缓存占用
@@ -280,7 +280,7 @@
      }
      ```
    - 任务删除时携带 `"stage": "deleted"` 与 `"deleted": true`。
-   - 队列重排 / 批量暂停恢复时推送 `stage: "reordered" | "paused_all" | "resumed_all"`（不附带单个 `job`，客户端可按需调用 `GET /api/jobs` 同步）。
+   - 队列重排 / 批量提交 / 批量暂停恢复时推送 `stage: "reordered" | "submitted_batch" | "paused_all" | "resumed_all"`（不附带单个 `job`，客户端可按需调用 `GET /api/jobs` 同步）。
 3. **其他事件**：`kind: "log"`（实时日志）、`kind: "gpu"`、`kind: "update"`、`kind: "model_update"`、`kind: "storage"`。
 
 ### 断线恢复与防丢事件做法

@@ -651,15 +651,19 @@ def test_vocalisation_classifier_allowlist_and_exclusions() -> None:
     from subtitles.vocalisation import classify_vocalisation_text
 
     # Explicit moan core (single, elongated, wave-dash, glottal, reduplicated, compound, exclamatory)
-    for txt in ("あ", "あー", "あぁ～", "あぁっ!", "うぅ", "んっ", "はぁ", "は〜", "は～", "はっ", "ふぅ", "ふっ", "ひぃっ", "あん", "あっあー", "はぁはぁ", "ふぅふぅ", "おほっ"):
+    for txt in (
+        "あ", "あー", "あぁ～", "あぁっ!", "うぅ", "んっ",
+        "は", "はぁ", "は〜", "は～", "はっ", "ふ", "ふぅ", "ふっ", "ひぃっ",
+        "あん", "あーん", "あ〜ん", "あっあー", "はぁはぁ", "ふぅふぅ", "おほっ",
+    ):
         label, count = classify_vocalisation_text(txt)
         assert label == "moan_core" and count == 1, f"{txt!r} -> {(label, count)}"
 
     assert classify_vocalisation_text("あー、あー、あー。") == ("moan_core", 3)
     assert classify_vocalisation_text("あ、うん") == ("moan_core", 2)
 
-    # Separate soft exclamation `お / おー / おお`
-    for txt in ("お", "おー", "おお", "おっ"):
+    # Run-only soft exclamations / gasps (`お`, `や`, single bare `い`)
+    for txt in ("お", "おー", "おお", "おっ", "や", "やっ!", "やぁ", "やー", "い", "イ", "ひょっ"):
         assert classify_vocalisation_text(txt) == ("moan_o", 1)
 
     # Backchannels / nasal humming (`うん`, `おん`, `え`)
@@ -670,30 +674,38 @@ def test_vocalisation_classifier_allowlist_and_exclusions() -> None:
         assert classify_vocalisation_text(txt) == ("e", 1)
 
     # Questions must ALWAYS be preserved.
-    for txt in ("え?", "え？", "うん?", "ん？", "あ?", "いい?"):
+    for txt in ("え?", "え？", "うん?", "ん？", "あ?", "は？", "ふ？", "や？", "い？", "いい?"):
         assert classify_vocalisation_text(txt)[0] == "question"
 
     # Real dialogue words, hesitation `うーん`, climax stem `イッ/いっ`, laughter, and cross-vowel `あう` must stay "other".
     for txt in (
         "はい",
         "いい",
+        "いー",
         "あーいい",
         "あ、はい",
         "おい",
         "おう",
         "へー",
         "うーん",
+        "ううん",
+        "ウウン",
+        "やあ",
+        "ヤア",
         "う〜ん",
         "う～ん",
         "おーん",
         "お〜ん",
+        "いや",
+        "やだ",
+        "やめて",
+        "やばい",
         "いえいえ",
         "イエーイ!",
         "イッ",
         "いっ",
         "あう",
-        "は",
-        "ふ",
+        "ひ",
         "はは",
         "ははは",
         "ふふ",
@@ -793,14 +805,51 @@ def test_plan_source_cues_vocalisation_filter_default_off_and_runs_dense_rules()
         {"start": 106.0, "end": 107.0, "speaker": "S01", "text": "気持ちいい"},
         {"start": 107.1, "end": 107.3, "speaker": "S01", "text": "あ"},      # isolated moan_core -> dropped!
         {"start": 108.5, "end": 109.2, "speaker": "S02", "text": "おー"},    # isolated moan_o -> kept!
-        {"start": 110.0, "end": 110.4, "speaker": "S01", "text": "イッ"},    # climax stem -> kept!
-        {"start": 111.0, "end": 111.5, "speaker": "S01", "text": "ふふ"},    # laugh -> kept!
+        {"start": 109.5, "end": 109.9, "speaker": "S01", "text": "やめろ"},  # dialogue breaks run
+        {"start": 110.1, "end": 110.3, "speaker": "S01", "text": "は"},      # isolated bare は in dense scene -> dropped!
+        {"start": 110.5, "end": 110.9, "speaker": "S01", "text": "やっ!"},   # isolated moan_o protest -> kept!
+        {"start": 111.2, "end": 111.6, "speaker": "S01", "text": "イッ"},    # climax stem -> kept!
+        {"start": 112.0, "end": 112.5, "speaker": "S01", "text": "ふふ"},    # laugh -> kept!
     ]
     dense_out = plan_source_cues(dense_scene, filter_vocalisations=True, linger_s=0.35)
-    assert [c["text"] for c in dense_out] == ["気持ちいい", "おー", "イッ", "ふふ"]
+    assert [c["text"] for c in dense_out] == ["気持ちいい", "おー", "やめろ", "やっ!", "イッ", "ふふ"]
     # Because filtering runs BEFORE linger clamping, "気持ちいい" keeps its full +0.35s linger
     # instead of being truncated by the removed 107.1s "あ".
     assert dense_out[0]["end"] == pytest.approx(107.35, abs=0.01)
+
+    # Bare `は` panting runs, `あーん` chains, and `や`/`い`/`ひょっ` multi-cue runs drop,
+    # while isolated sparse uses and real words (`ううん`, `やあ`, `ひょっとして`) survive.
+    for chain_texts in (
+        ["は", "は", "は", "は", "は"],
+        ["あーん", "あーん", "あー", "あーん"],
+        ["や", "や", "や"],
+        ["はぁ", "い", "い", "あ"],
+        ["あー", "ひょっ", "うん", "は"],
+    ):
+        chain = [
+            {"start": 200.0 + i * 1.2, "end": 200.5 + i * 1.2, "speaker": "S01", "text": t}
+            for i, t in enumerate(chain_texts)
+        ]
+        assert plan_source_cues(chain, filter_vocalisations=True) == []
+
+    sparse_new_tokens = [
+        {"start": 0.0, "end": 1.0, "speaker": "S01", "text": "どうぞ"},
+        {"start": 1.4, "end": 1.8, "speaker": "S02", "text": "あーん"},
+        {"start": 20.0, "end": 20.5, "speaker": "S01", "text": "やあ"},
+        {"start": 40.0, "end": 40.4, "speaker": "S02", "text": "は"},
+        {"start": 60.0, "end": 60.4, "speaker": "S01", "text": "ひょっ"},
+        {"start": 61.0, "end": 61.4, "speaker": "S01", "text": "ううん"},
+        {"start": 62.0, "end": 62.6, "speaker": "S01", "text": "ひょっとして"},
+    ]
+    assert [c["text"] for c in plan_source_cues(sparse_new_tokens, filter_vocalisations=True)] == [
+        "どうぞ",
+        "あーん",
+        "やあ",
+        "は",
+        "ひょっ",
+        "ううん",
+        "ひょっとして",
+    ]
 
     # Sentence-split clause fragments and non-monotonic overlaps are handled safely.
     from subtitles.vocalisation import filter_vocalisation_cues

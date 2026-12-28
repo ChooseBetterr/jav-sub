@@ -49,9 +49,13 @@ class ConfigIssue:
     message: str
 
 
+DEFAULT_HF_ENDPOINT = "https://huggingface.co"
+CN_DEFAULT_HF_ENDPOINT = "https://hf-mirror.com"
+
 SETTINGS_SPECS: tuple[SettingSpec, ...] = (
     # Network & Hub
     SettingSpec("HF_HOME", "text", "./models"),
+    SettingSpec("CN_MIRROR_ENABLED", "bool", "0", ui_writable=True),
     SettingSpec("HF_ENDPOINT", "text", "", ui_writable=True),
     SettingSpec(
         "PROXY_PROTOCOL",
@@ -270,10 +274,10 @@ def normalize_base_url(url: str) -> str:
 def normalize_hf_endpoint(endpoint: str) -> str:
     cleaned = (endpoint or "").strip().rstrip("/")
     if not cleaned:
-        return "https://huggingface.co"
+        return DEFAULT_HF_ENDPOINT
     parts = urlsplit(cleaned)
     if parts.scheme not in ("http", "https") or not parts.hostname:
-        return "https://huggingface.co"
+        return DEFAULT_HF_ENDPOINT
     return cleaned
 
 
@@ -374,8 +378,17 @@ class ConfigSnapshot:
         return env_proxy
 
     @property
+    def cn_mirror_enabled(self) -> bool:
+        return bool(self.get("CN_MIRROR_ENABLED", False))
+
+    @property
     def hf_endpoint(self) -> str:
-        return normalize_hf_endpoint(self.get("HF_ENDPOINT", ""))
+        raw = self.raw("HF_ENDPOINT", "").strip()
+        if raw:
+            return normalize_hf_endpoint(raw)
+        if self.cn_mirror_enabled:
+            return CN_DEFAULT_HF_ENDPOINT
+        return DEFAULT_HF_ENDPOINT
 
     @property
     def translation_backend(self) -> str:

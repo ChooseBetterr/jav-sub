@@ -479,6 +479,32 @@ def test_browser_e2e_interactive_clicks_sse_and_updater(
                     t2 = await _eval("document.documentElement.dataset.theme || 'light'")
                     assert t2 == t0
 
+                    # Verify toggling the independent CN mirror switch updates the network badge without errors.
+                    assert await _eval("document.getElementById('cn-mirror-enabled').checked") is False
+                    await _eval(
+                        "(() => {"
+                        "  const el = document.getElementById('cn-mirror-enabled');"
+                        "  el.checked = true; el.dispatchEvent(new Event('change', {bubbles:true}));"
+                        "})()"
+                    )
+                    for _ in range(40):
+                        if await _eval("document.getElementById('proxy-status-tag').textContent === '国内镜像'"):
+                            break
+                        await asyncio.sleep(0.1)
+                    assert await _eval("document.getElementById('proxy-status-tag').textContent") == "国内镜像"
+                    assert await _eval("document.getElementById('proxy-status-tag').dataset.on") == "on"
+                    await _eval(
+                        "(() => {"
+                        "  const el = document.getElementById('cn-mirror-enabled');"
+                        "  el.checked = false; el.dispatchEvent(new Event('change', {bubbles:true}));"
+                        "})()"
+                    )
+                    for _ in range(40):
+                        if await _eval("document.getElementById('proxy-status-tag').textContent === '未启用'"):
+                            break
+                        await asyncio.sleep(0.1)
+                    assert await _eval("document.getElementById('proxy-status-tag').textContent") == "未启用"
+
                     # Verify selecting a model from combobox marks translation settings dirty.
                     await _eval(
                         "(() => {"
@@ -703,6 +729,13 @@ def test_browser_e2e_interactive_clicks_sse_and_updater(
                             break
                         await asyncio.sleep(0.05)
                     assert await _eval("!document.getElementById('conflict-modal').hidden") is True
+                    # While submission / conflict modal is in flight, pending queue & intake controls must stay locked.
+                    assert await _eval("document.getElementById('btn-submit').disabled") is True
+                    assert await _eval("document.getElementById('btn-add-folder').disabled") is True
+                    assert await _eval("document.getElementById('btn-clear-pending').disabled") is True
+                    assert await _eval("document.querySelector('.pending-remove-btn')?.disabled") is True
+                    await _eval("window.__javSubHandleNativeDrop(['C:/fake-extra.mp4'])")
+                    assert await _eval("document.querySelectorAll('.pending-item').length") == 1
                     assert await _eval("document.getElementById('btn-conflict-confirm').disabled") is True
                     await _eval("document.getElementById('conflict-opt-rename').click()")
                     assert await _eval("document.getElementById('btn-conflict-confirm').disabled") is False
@@ -712,6 +745,8 @@ def test_browser_e2e_interactive_clicks_sse_and_updater(
                             break
                         await asyncio.sleep(0.1)
                     assert (tmp_path / "sample-a.1.srt").is_file()
+                    assert await _eval("document.getElementById('btn-add-folder').disabled") is False
+                    assert await _eval("document.getElementById('btn-clear-pending').disabled") is False
 
                     # Verify opt-in ASR model update notice appears in sidebar & version pill, then dismisses cleanly.
                     for _ in range(40):

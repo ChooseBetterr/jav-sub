@@ -140,6 +140,16 @@ def test_web_api_settings_readiness_and_job_routes_over_asgi(tmp_path: Path) -> 
             assert r_proto.status_code == 200
             assert r_proto.json()["proxy_protocol"] == "socks5"
 
+            # CN_MIRROR_ENABLED toggles cleanly and independently of proxy settings.
+            assert r_proto.json()["cn_mirror_enabled"] is False
+            r_mirror_on = await client.post("/api/settings", json={"CN_MIRROR_ENABLED": True})
+            assert r_mirror_on.status_code == 200
+            assert r_mirror_on.json()["cn_mirror_enabled"] is True
+            assert r_mirror_on.json()["proxy_enabled"] is False
+            r_mirror_off = await client.post("/api/settings", json={"CN_MIRROR_ENABLED": False})
+            assert r_mirror_off.status_code == 200
+            assert r_mirror_off.json()["cn_mirror_enabled"] is False
+
             # Failed proxy test must NOT persist or enable the broken proxy.
             r_bad_proxy = await client.post(
                 "/api/proxy/test",
@@ -1317,6 +1327,122 @@ def test_reveal_in_folder_windows_shell_api_unc_normalization_and_parent_fallbac
             assert resp.status_code == 400
             assert "无法打开目标目录" in resp.json()["detail"]
         assert exists_threads and all(tid != loop_tid for tid in exists_threads)
+
+    try:
+        asyncio.run(_scenario())
+    finally:
+        app.state.runtime.shutdown()
+
+
+def test_large_batch_folder_scan_offloop_submit_and_coalesced_sse(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    import threading
+    import web.security as sec_mod
+
+    assert sec_mod.MAX_BATCH_VIDEO_PATHS == 2000
+    assert sec_mod.MAX_FOLDER_SCAN_DEPTH == 8
+
+    # 1. Deep directory scanning reaches depth 8 and accurately reports truncation.
+    deep_root = tmp_path / "deep_lib"
+    cur = deep_root
+    for level in range(1, 8):
+        cur = cur / f"lv{level}"
+    cur.mkdir(parents=True)
+    deep_vid = cur / "deep-sample.mp4"
+    deep_vid.write_bytes(b"v")
+    too_deep = cur / "lv8" / "lv9"
+    too_deep.mkdir(parents=True)
+    (too_deep / "too-deep.mp4").write_bytes(b"v")
+
+    found_deep, trunc_deep = sec_mod.scan_video_folder_with_status(deep_root)
+    assert [Path(p).name for p in found_deep] == ["deep-sample.mp4"]
+    assert trunc_deep is False
+
+    # Overlapping dropped file + folder returns full `limit` unique items and sets `truncated=True`.
+    flat_dir = tmp_path / "flat_lib"
+    flat_dir.mkdir()
+    flat_vids = []
+    for i in range(6):
+        vp = flat_dir / f"v{i:02d}.mp4"
+        vp.write_bytes(b"v")
+        flat_vids.append(vp)
+    dropped, dropped_trunc = sec_mod.resolve_dropped_video_paths_with_status(
+        [str(flat_vids[0]), str(flat_dir)],
+        limit=4,
+    )
+    assert len(dropped) == 4
+    assert dropped_trunc is True
+
+    # 2. `/api/jobs/preflight` & `/api/jobs` accept > 500 paths, reject > 2000, run stat off-loop,
+    #    and coalesce > 20 newly submitted jobs into a single `submitted_batch` SSE resync event.
+    ws = WorkspacePaths(tmp_path / "batch_2k_ws")
+    ws.ensure_runtime_dirs()
+    app = create_app(paths=ws, start_background_probes=False)
+    app.state.runtime._closed = True
+
+    batch_dir = tmp_path / "batch_505"
+    batch_dir.mkdir()
+    vids_505: list[str] = []
+    for i in range(505):
+        vp = batch_dir / f"sample-{i:04d}.mp4"
+        vp.write_bytes(b"v")
+        vids_505.append(str(vp))
+
+    is_file_tids: list[int] = []
+    orig_is_file = Path.is_file
+
+    def _tracked_is_file(self: Path) -> bool:
+        if self.name == "sample-0000.mp4":
+            is_file_tids.append(threading.get_ident())
+        return orig_is_file(self)
+
+    monkeypatch.setattr(Path, "is_file", _tracked_is_file)
+
+    async def _scenario() -> None:
+        loop_tid = threading.get_ident()
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://127.0.0.1:2233") as client:
+            # 2001 items rejected by Pydantic max_length=2000.
+            r_over = await client.post(
+                "/api/jobs/preflight",
+                json={"video_paths": [vids_505[0]] * 2001, "mode": "zh"},
+            )
+            assert r_over.status_code == 422
+
+            # 505 items accepted cleanly (old 500 cap lifted) and stat runs off event loop.
+            r_pre = await client.post(
+                "/api/jobs/preflight",
+                json={"video_paths": vids_505, "mode": "zh"},
+            )
+            assert r_pre.status_code == 200
+            assert r_pre.json()["total"] == 505
+
+            seen_job_events: list[dict[str, Any]] = []
+            unsub = app.state.runtime.event_bus.subscribe_sync(
+                lambda ev: seen_job_events.append(ev.to_dict()) if ev.kind == "job" else None
+            )
+            try:
+                r_sub = await client.post(
+                    "/api/jobs",
+                    json={"video_paths": vids_505[:25], "mode": "zh", "on_exists": "overwrite"},
+                )
+            finally:
+                unsub()
+            assert r_sub.status_code == 200
+            assert len(r_sub.json()["ids"]) == 25
+            assert len(seen_job_events) == 1
+            assert seen_job_events[0]["stage"] == "submitted_batch"
+
+            # `/api/resolve-dropped` returns `truncated` and `limit` metadata.
+            r_drop = await client.post("/api/resolve-dropped", json={"paths": [str(flat_dir)]})
+            assert r_drop.status_code == 200
+            drop_data = r_drop.json()
+            assert len(drop_data["paths"]) == 6
+            assert drop_data["truncated"] is False
+            assert drop_data["limit"] == 2000
+
+        assert is_file_tids and all(tid != loop_tid for tid in is_file_tids)
 
     try:
         asyncio.run(_scenario())

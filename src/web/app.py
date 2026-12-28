@@ -27,25 +27,25 @@ from core.settings import (
     build_proxy_url,
     mask_secret,
     normalize_base_url,
-    normalize_hf_endpoint,
     validate_proxy_host,
     validate_proxy_port,
 )
 from llm.transport import fetch_available_models, redact_url_credentials
 from web.runtime import WebRuntime
 from web.security import (
+    MAX_BATCH_VIDEO_PATHS,
     LocalOriginSecurityMiddleware,
     open_video_with_subtitle,
     pick_native_directory,
-    pick_native_folder,
+    pick_native_folder_with_status,
     pick_native_videos,
-    resolve_dropped_video_paths,
+    resolve_dropped_video_paths_with_status,
     reveal_in_folder,
 )
 
 
 class SubmitJobsBody(BaseModel):
-    video_paths: list[str] = Field(..., min_length=1, max_length=500)
+    video_paths: list[str] = Field(..., min_length=1, max_length=MAX_BATCH_VIDEO_PATHS)
     mode: str = "zh"
     output_dir: str = ""
     max_workers: int = Field(default=4, ge=1, le=64)
@@ -53,7 +53,7 @@ class SubmitJobsBody(BaseModel):
 
 
 class PreflightJobsBody(BaseModel):
-    video_paths: list[str] = Field(..., min_length=1, max_length=500)
+    video_paths: list[str] = Field(..., min_length=1, max_length=MAX_BATCH_VIDEO_PATHS)
     mode: str = "zh"
     output_dir: str = ""
 
@@ -96,6 +96,7 @@ class SettingsUpdateBody(BaseModel):
     PROXY_PROTOCOL: str | None = None
     PROXY_HOST: str | None = None
     PROXY_PORT: str | int | None = None
+    CN_MIRROR_ENABLED: bool | None = None
     HF_ENDPOINT: str | None = None
 
 
@@ -255,6 +256,7 @@ def create_app(
             "proxy_protocol": snap.get("PROXY_PROTOCOL", "http"),
             "proxy_host": host,
             "proxy_port": port,
+            "cn_mirror_enabled": snap.cn_mirror_enabled,
             "hf_endpoint": snap.raw("HF_ENDPOINT"),
         }
 
@@ -301,6 +303,8 @@ def create_app(
             updates["SUBTITLE_FILTER_VOCALISATIONS"] = "1" if body.SUBTITLE_FILTER_VOCALISATIONS else "0"
         if body.SUBTITLE_STRIP_PUNCTUATION is not None:
             updates["SUBTITLE_STRIP_PUNCTUATION"] = "1" if body.SUBTITLE_STRIP_PUNCTUATION else "0"
+        if body.CN_MIRROR_ENABLED is not None:
+            updates["CN_MIRROR_ENABLED"] = "1" if body.CN_MIRROR_ENABLED else "0"
 
         if body.PROXY_ENABLED is False:
             updates["PROXY_HOST"] = ""
@@ -373,7 +377,7 @@ def create_app(
             PROXY_HOST=host,
             PROXY_PORT=port,
         )
-        probe_url = normalize_hf_endpoint(probe_snap.raw("HF_ENDPOINT")) + "/api/whoami-v2"
+        probe_url = probe_snap.hf_endpoint + "/api/whoami-v2"
         proxy_url = build_proxy_url(proto, host, port)
 
         def _probe() -> tuple[bool, str]:
@@ -444,54 +448,53 @@ def create_app(
             response.headers[k] = v
         return res
 
+    def _resolve_batch_inputs(raw_paths: list[str], raw_output_dir: str) -> tuple[list[Path], str]:
+        cleaned_paths: list[Path] = []
+        for raw_p in raw_paths:
+            p = Path(raw_p.strip()).expanduser()
+            if not p.is_file():
+                raise ValueError(f"文件不存在：{raw_p}")
+            cleaned_paths.append(p.resolve())
+        out_dir = raw_output_dir.strip()
+        if out_dir:
+            out_p = Path(out_dir).expanduser()
+            if out_p.is_file():
+                raise ValueError(f"输出目录不能是已有文件：{out_dir}")
+        return (cleaned_paths, out_dir)
+
     @app.post("/api/jobs/preflight")
     async def preflight_jobs(body: PreflightJobsBody) -> dict[str, Any]:
         if body.mode not in VALID_SUBTITLE_MODES:
             raise HTTPException(400, f"无效的字幕输出模式：{body.mode}")
-        cleaned_paths: list[Path] = []
-        for raw_p in body.video_paths:
-            p = Path(raw_p.strip()).expanduser()
-            if not p.is_file():
-                raise HTTPException(400, f"文件不存在：{raw_p}")
-            cleaned_paths.append(p.resolve())
-        out_dir = body.output_dir.strip()
-        if out_dir:
-            out_p = Path(out_dir).expanduser()
-            if out_p.is_file():
-                raise HTTPException(400, f"输出目录不能是已有文件：{out_dir}")
-        return await asyncio.to_thread(
-            rt().preflight_jobs,
-            cleaned_paths,
-            mode=body.mode,
-            output_dir=out_dir,
-        )
+        r = rt()
+
+        def _run_preflight() -> dict[str, Any]:
+            cleaned_paths, out_dir = _resolve_batch_inputs(body.video_paths, body.output_dir)
+            return r.preflight_jobs(cleaned_paths, mode=body.mode, output_dir=out_dir)
+
+        try:
+            return await asyncio.to_thread(_run_preflight)
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
 
     @app.post("/api/jobs")
     async def create_jobs(body: SubmitJobsBody, response: Response) -> dict[str, Any]:
         if body.mode not in VALID_SUBTITLE_MODES:
             raise HTTPException(400, f"无效的字幕输出模式：{body.mode}")
         r = rt()
-        cleaned_paths: list[Path] = []
-        for raw_p in body.video_paths:
-            p = Path(raw_p.strip()).expanduser()
-            if not p.is_file():
-                raise HTTPException(400, f"文件不存在：{raw_p}")
-            cleaned_paths.append(p.resolve())
 
-        out_dir = body.output_dir.strip()
-        if out_dir:
-            out_p = Path(out_dir).expanduser()
-            if out_p.is_file():
-                raise HTTPException(400, f"输出目录不能是已有文件：{out_dir}")
-
-        try:
-            res = r.submit_user_paths(
+        def _run_submit() -> dict[str, Any]:
+            cleaned_paths, out_dir = _resolve_batch_inputs(body.video_paths, body.output_dir)
+            return r.submit_user_paths(
                 cleaned_paths,
                 mode=body.mode,
                 output_dir=out_dir,
                 max_workers=body.max_workers,
                 on_exists=body.on_exists,
             )
+
+        try:
+            res = await asyncio.to_thread(_run_submit)
         except ValueError as exc:
             raise HTTPException(400, str(exc)) from exc
         for k, v in _state_headers(int(res["epoch"]), int(res["revision"])).items():
@@ -639,12 +642,15 @@ def create_app(
     @app.post("/api/pick-files")
     async def api_pick_files() -> dict[str, Any]:
         paths_list = await asyncio.to_thread(pick_native_videos)
-        return {"paths": paths_list}
+        truncated = len(paths_list) > MAX_BATCH_VIDEO_PATHS
+        if truncated:
+            paths_list = paths_list[:MAX_BATCH_VIDEO_PATHS]
+        return {"paths": paths_list, "truncated": truncated, "limit": MAX_BATCH_VIDEO_PATHS}
 
     @app.post("/api/pick-folder")
     async def api_pick_folder() -> dict[str, Any]:
-        paths_list = await asyncio.to_thread(pick_native_folder)
-        return {"paths": paths_list}
+        paths_list, truncated = await asyncio.to_thread(pick_native_folder_with_status)
+        return {"paths": paths_list, "truncated": truncated, "limit": MAX_BATCH_VIDEO_PATHS}
 
     @app.post("/api/pick-output-dir")
     async def api_pick_output_dir() -> dict[str, Any]:
@@ -653,8 +659,8 @@ def create_app(
 
     @app.post("/api/resolve-dropped")
     async def api_resolve_dropped(body: DroppedPathsBody) -> dict[str, Any]:
-        paths_list = await asyncio.to_thread(resolve_dropped_video_paths, body.paths)
-        return {"paths": paths_list}
+        paths_list, truncated = await asyncio.to_thread(resolve_dropped_video_paths_with_status, body.paths)
+        return {"paths": paths_list, "truncated": truncated, "limit": MAX_BATCH_VIDEO_PATHS}
 
     @app.post("/api/open-video")
     async def api_open_video(body: JobActionBody) -> dict[str, Any]:

@@ -318,21 +318,24 @@ class WebRuntime:
             all_ids, new_ids, rev = self.store.submit_batch(requests, paused=force_paused)
             if new_ids:
                 self._queue_cv.notify_all()
-        for jid in new_ids:
-            job, _, epoch, _ = self.store.get_job(jid)
-            if job is not None:
-                self.event_bus.publish(
-                    AppEvent(
-                        kind="job",
-                        job_id=jid,
-                        run_id=str(job["run_id"]),
-                        stage=str(job["stage"]),
-                        label=str(job["stage_label"]),
-                        revision=rev,
-                        epoch=epoch,
-                        extra={"job": job},
+        if len(new_ids) > 20:
+            self._publish_queue_resync(rev, stage="submitted_batch")
+        else:
+            for jid in new_ids:
+                job, _, epoch, _ = self.store.get_job(jid)
+                if job is not None:
+                    self.event_bus.publish(
+                        AppEvent(
+                            kind="job",
+                            job_id=jid,
+                            run_id=str(job["run_id"]),
+                            stage=str(job["stage"]),
+                            label=str(job["stage_label"]),
+                            revision=rev,
+                            epoch=epoch,
+                            extra={"job": job},
+                        )
                     )
-                )
         return (all_ids, rev)
 
     def preflight_jobs(

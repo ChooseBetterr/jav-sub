@@ -217,6 +217,7 @@ export function initSettingsController() {
   const filterVocCheckbox = byId('filter-vocalisations');
   const stripPunctCheckbox = byId('strip-punctuation');
 
+  const cnMirrorEnabled = byId('cn-mirror-enabled');
   const proxyEnabled = byId('proxy-enabled');
   const proxyProto = byId('proxy-protocol');
   const proxyHost = byId('proxy-host');
@@ -228,6 +229,7 @@ export function initSettingsController() {
   const combobox = createModelCombobox(modelInput, modelList);
   let dirtyFields = new Set();
   let testingProxy = false;
+  let savingCnMirror = false;
   let savingFilterVoc = false;
   let savingStripPunct = false;
   let tuneAutoOpened = false;
@@ -266,13 +268,26 @@ export function initSettingsController() {
   }
 
   function updateProxyUiState() {
+    const mirrorOn = Boolean(cnMirrorEnabled && cnMirrorEnabled.checked);
     const on = Boolean(proxyEnabled.checked);
     const host = proxyHost.value.trim();
     const port = proxyPort.value.trim();
     const hasEndpoint = Boolean(host && port);
-    proxyTag.dataset.on = on && hasEndpoint ? 'on' : 'off';
-    proxyTag.textContent = on && hasEndpoint ? `${proxyProto.value} :${port}` : '未启用';
-    proxyTag.title = on && hasEndpoint ? `${proxyProto.value}://${host}:${port}` : '未启用网络代理';
+    const proxyActive = on && hasEndpoint;
+    proxyTag.dataset.on = proxyActive || mirrorOn ? 'on' : 'off';
+    if (mirrorOn && proxyActive) {
+      proxyTag.textContent = `国内镜像 · :${port}`;
+      proxyTag.title = `已启用国内镜像加速与代理 ${proxyProto.value}://${host}:${port}`;
+    } else if (proxyActive) {
+      proxyTag.textContent = `${proxyProto.value} :${port}`;
+      proxyTag.title = `${proxyProto.value}://${host}:${port}`;
+    } else if (mirrorOn) {
+      proxyTag.textContent = '国内镜像';
+      proxyTag.title = '已启用国内镜像加速';
+    } else {
+      proxyTag.textContent = '未启用';
+      proxyTag.title = '未启用国内镜像加速或网络代理';
+    }
     proxyProto.disabled = testingProxy;
     proxyHost.disabled = testingProxy;
     proxyPort.disabled = testingProxy;
@@ -434,6 +449,31 @@ export function initSettingsController() {
     apiKeyInput.type = apiKeyInput.type === 'password' ? 'text' : 'password';
   });
 
+  if (cnMirrorEnabled) {
+    cnMirrorEnabled.addEventListener('change', async () => {
+      const nextVal = Boolean(cnMirrorEnabled.checked);
+      savingCnMirror = true;
+      cnMirrorEnabled.disabled = true;
+      clearProxyTestFeedback();
+      try {
+        const { data } = await requestJson('/api/settings', {
+          method: 'POST',
+          body: { CN_MIRROR_ENABLED: nextVal },
+        });
+        cnMirrorEnabled.checked = Boolean(data.cn_mirror_enabled);
+        updateProxyUiState();
+        showToast(cnMirrorEnabled.checked ? '国内镜像加速已开启' : '国内镜像加速已关闭', 'ok');
+      } catch (err) {
+        cnMirrorEnabled.checked = !nextVal;
+        updateProxyUiState();
+        showToast(err.message, 'error');
+      } finally {
+        savingCnMirror = false;
+        cnMirrorEnabled.disabled = false;
+      }
+    });
+  }
+
   for (const el of [proxyProto, proxyHost, proxyPort]) {
     el.addEventListener('input', () => {
       clearProxyTestFeedback();
@@ -560,6 +600,10 @@ export function initSettingsController() {
     }
     if (stripPunctCheckbox && !savingStripPunct) {
       stripPunctCheckbox.checked = Boolean(data.strip_punctuation);
+    }
+
+    if (cnMirrorEnabled && !savingCnMirror) {
+      cnMirrorEnabled.checked = Boolean(data.cn_mirror_enabled);
     }
 
     if (!testingProxy) {

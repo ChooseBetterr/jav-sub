@@ -1,9 +1,9 @@
 jav-sub 安装与使用
 ====================
 
-双击 jav-sub.exe 启动程序。首次运行会自动测速并询问代理（可按回车跳过，或填
-http://127.0.0.1:端口 / socks5://127.0.0.1:端口，自动保存到 config\config.json），
-随后自动装好运行环境（约 75 MB）并打开主窗口；中断后重新双击会自动续装。
+双击 jav-sub.exe 启动程序。首次运行会自动测速并询问是否开启国内镜像加速（输入 m）
+或配置本地代理（输入 y，自动保存到 config\config.json），随后自动装好运行环境
+（约 75 MB）并打开主窗口；中断后重新双击可续装。也可在控制台左侧「网络设置」随时开关。
 
 所需模型与本地推理运行库均按需自动下载到 models\（升级时全部保留）：
 * 推理运行库（llama.cpp）：NVIDIA 约 630 MB（CUDA），AMD / Intel Arc / 旧款 N 卡约 37 MB（Vulkan）
@@ -58,6 +58,7 @@ https://developer.microsoft.com/en-us/microsoft-edge/webview2/
   jav-sub-cli.cmd --keep-console                  打开窗口后保留控制台
   jav-sub-cli.cmd --no-window                     仅启动本地 HTTP + SSE 服务（不打开窗口）
   jav-sub-cli.cmd --proxy http://127.0.0.1:7890   指定代理启动
+  jav-sub-cli.cmd --cn-mirror                     开启国内镜像加速并保存配置
   jav-sub-cli.cmd --yes                           自动确认交互提示
   jav-sub-cli.cmd --reinstall                     重新安装 .venv 运行环境
   jav-sub-cli.cmd --install-only                  仅完成安装/自检/升级后退出

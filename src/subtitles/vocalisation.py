@@ -115,23 +115,26 @@ LAUGH_TOKEN_RE: re.Pattern[str] = re.compile(
 # Core explicit single-syllable moan/breath/sigh patterns.
 # Notable intentional EXCLUSIONS:
 # - No `イッ` / `いっ` (climax verb stem truncated from `イク` / `イッちゃう`).
-# - No `はい` / `いい` / `おい` / `おう` / `へー` / `いえいえ` (real words).
-# - No bare `は` / `ふ` / `ひ` (requires breath vowel/elongation or glottal `っ`).
-# - `お/おー/おお/おっ` is classified separately as `MOAN_O_TOKEN_RE` because
-#   isolated occurrences in dialogue are usually genuine exclamation reactions.
+# - No `はい` / `いい` / `おい` / `おう` / `へー` / `いえいえ` / `いや` / `やだ` (real words).
+# - No bare `ひ` (requires breath vowel/elongation or glottal `っ`).
+# - Bare `は` / `ふ` are allowed here because ASR frequently transcribes rapid
+#   panting/exhales as single `は`; `は？`/`ふ？` stay protected as questions,
+#   `はは`/`ふふ` stay protected as laughter, and isolated sparse uses stay kept.
+# - `あーん`/`あ〜ん` allows medial elongation (distinct from hesitation `うーん`).
+# - `お/おー/おお/おっ`, `や/やっ/やぁ`, and single bare `い` live in
+#   `MOAN_O_TOKEN_RE` so they can join multi-cue moan chains without ever being
+#   dropped when isolated (protecting greetings, short protests, and reactions).
 # - Includes `おほ`/`おほっ` (observed exclamatory moan variant).
 MOAN_CORE_TOKEN_RE: re.Pattern[str] = re.compile(
     r"^(?:"
     r"[あぁアァ]+[ー〜～]*[っッ]*"
     r"|[うぅウゥ]+[ー〜～]*[っッ]*"
     r"|[んン]+[あぁうぅおぉアァウゥオォー〜～]*[っッ]*"
-    r"|[はハ][あぁアァー〜～]+[っッ]*"
-    r"|[はハ][っッ]+"
-    r"|[ふフ][あぁうぅえぇアァウゥエェー〜～]+[っッ]*"
-    r"|[ふフ][っッ]+"
+    r"|[はハ][あぁアァー〜～]*[っッ]*"
+    r"|[ふフ][あぁうぅえぇアァウゥエェー〜～]*[っッ]*"
     r"|[ひヒ][いぃゃぁイィャァー〜～]+[っッ]*"
     r"|[ひヒ][っッ]+"
-    r"|[あぁアァ]+[んン]+[ー〜～]*[っッ]*"
+    r"|[あぁアァ]+[ー〜～]*[んン]+[ー〜～]*[っッ]*"
     r"|[おぉオォ]+[ほホ][おぉオォー〜～]*[っッ]*"
     r")$"
 )
@@ -148,9 +151,18 @@ MOAN_CORE_REDUPLICATED_RE: re.Pattern[str] = re.compile(
     r")$"
 )
 
-# Soft exclamation `お / おー / おお / おっ`: allowed inside multi-cue moan runs
-# (e.g. "あ | お | お | お | あ"), but NEVER dropped when isolated.
-MOAN_O_TOKEN_RE: re.Pattern[str] = re.compile(r"^[おぉオォ]+[ー〜～]*[っッ]*$")
+# Run-only soft exclamations / gasps (`お/おー/おお/おっ`, `や/やっ/やぁ/やー`, `ひょっ`,
+# and strictly single-character bare `い`—never `いい`/`いー`/`いっ`/`イッ`):
+# allowed to drop inside multi-cue moan runs (e.g. "あ | お | お | あ",
+# "や | や | や", "はぁ | い | い | あ"), but NEVER dropped when isolated.
+MOAN_O_TOKEN_RE: re.Pattern[str] = re.compile(
+    r"^(?:"
+    r"[おぉオォ]+[ー〜～]*[っッ]*"
+    r"|[やゃヤャ][ぁァー〜～]*[っッ]*"
+    r"|[ひヒ][ょョ][っッ]"
+    r"|[いぃイィ]"
+    r")$"
+)
 
 # Backchannel / muffled nasal humming (`うん`, `おん`).
 # - Elongated thinking/hesitation forms ("うーん", "おーん") intentionally do NOT
@@ -176,7 +188,8 @@ _EXPLICIT_MOAN_CLASSES: frozenset[VocalisationClass] = frozenset(
 def _classify_single_token(token: str) -> VocalisationClass:
     if not token or len(token) > MAX_VOCALISATION_TOKEN_LEN:
         return "other"
-    if LAUGH_TOKEN_RE.match(token):
+    # A doubled vowel in ううん is a negative answer, not an affirmative hum.
+    if token in ("ううん", "ウウン") or LAUGH_TOKEN_RE.match(token):
         return "other"
     if BACKCHANNEL_UN_RE.match(token):
         return "un"

@@ -97,7 +97,7 @@
           </div>
         </section>
 
-        <!-- Network Proxy -->
+        <!-- Network Settings -->
         <section class="group-card">
           <details class="collapsible" id="panel-proxy">
             <summary class="card-summary">
@@ -107,7 +107,7 @@
                   <path d="M3.6 9h16.8M3.6 15h16.8"></path>
                   <path d="M12 3a14.5 14.5 0 0 1 0 18 14.5 14.5 0 0 1 0-18"></path>
                 </svg>
-                <span>网络代理</span>
+                <span>网络设置</span>
               </span>
               <span class="summary-right">
                 <span class="badge-tag" id="proxy-status-tag" data-on="off">未启用</span>
@@ -115,8 +115,15 @@
               </span>
             </summary>
             <div class="collapsible-body">
+              <div class="switch-row" title="开启后优先使用国内镜像下载依赖与模型（翻译模型走魔搭、语音模型走 hf-mirror）；可与下方网络代理同时启用，手动配置的 HF_ENDPOINT 优先级更高">
+                <span>国内镜像加速</span>
+                <label class="switch">
+                  <input type="checkbox" id="cn-mirror-enabled">
+                  <span class="switch-track"></span>
+                </label>
+              </div>
               <div class="switch-row">
-                <span>启用代理</span>
+                <span>网络代理</span>
                 <label class="switch">
                   <input type="checkbox" id="proxy-enabled">
                   <span class="switch-track"></span>
@@ -144,7 +151,7 @@
                 <button class="btn btn-secondary btn-sm" id="btn-proxy-test" type="button" disabled>测试连接</button>
                 <span class="test-feedback" id="proxy-test-result"></span>
               </div>
-              <p class="hint-text">用于模型下载与 API 请求，点击「测试连接」验证连通性。</p>
+              <p class="hint-text">国内镜像用于加速依赖与模型下载，网络代理用于模型下载与 API 请求，两者可独立开关。</p>
             </div>
           </details>
         </section>
