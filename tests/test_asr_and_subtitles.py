@@ -1940,3 +1940,44 @@ def test_asr_concurrency_review_regressions_warm_reuse_oom_cache_cancel_and_keys
             snap.with_overrides(ASR_PARALLEL=1),
         )
     assert mgr2._proc is None and mgr2._loaded_base_key is None
+
+
+def test_chunking_rms_envelope_rejects_truncated_and_overflow_wav(tmp_path: Path) -> None:
+    import struct
+
+    from asr.chunking import compute_wav_rms_envelope
+    from core.errors import AppError
+
+    wav_ok = tmp_path / "sample.wav"
+    with wave.open(str(wav_ok), "wb") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(16000)
+        wf.writeframes(np.zeros(16000, dtype=np.int16).tobytes())
+
+    raw_ok = wav_ok.read_bytes()
+
+    # Odd-byte truncation (-1 byte) raises AUDIO_CORRUPT instead of raw NumPy ValueError.
+    wav_odd = tmp_path / "trunc_odd.wav"
+    wav_odd.write_bytes(raw_ok[:-1])
+    with pytest.raises(AppError) as exc_odd:
+        compute_wav_rms_envelope(wav_odd)
+    assert exc_odd.value.code == "AUDIO_CORRUPT"
+
+    # Even-byte truncation (-2 bytes) is also caught cleanly instead of silently dropping audio.
+    wav_even = tmp_path / "trunc_even.wav"
+    wav_even.write_bytes(raw_ok[:-2])
+    with pytest.raises(AppError) as exc_even:
+        compute_wav_rms_envelope(wav_even)
+    assert exc_even.value.code == "AUDIO_CORRUPT"
+
+    # Unfinalized 0xFFFFFFFF data header mismatch raises AUDIO_CORRUPT.
+    wav_ffff = tmp_path / "ffff_header.wav"
+    buf = bytearray(raw_ok)
+    data_idx = buf.index(b"data")
+    struct.pack_into("<I", buf, 4, 0xFFFFFFFF)
+    struct.pack_into("<I", buf, data_idx + 4, 0xFFFFFFFF)
+    wav_ffff.write_bytes(bytes(buf))
+    with pytest.raises(AppError) as exc_ffff:
+        compute_wav_rms_envelope(wav_ffff)
+    assert exc_ffff.value.code == "AUDIO_CORRUPT"

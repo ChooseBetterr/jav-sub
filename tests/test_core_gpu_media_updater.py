@@ -2054,3 +2054,214 @@ def test_download_progress_logger_xet_dual_progress_throttle_retry_cancel_and_bg
             hub_mod._RUNTIME_LOCK.notify_all()
         t_rel.join(timeout=2.0)
     assert bg_logs == ["本地 Vulkan 推理运行库正在后台下载，等待准备完成..."]
+
+
+def test_sequential_read_selection_fallback_progress_and_wav_validation(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    import struct
+    import subprocess
+    import wave
+
+    from core import media as media_mod
+    from core.errors import AppError
+
+    def _write_valid_wav(path: Path, n_samples: int = 1600) -> None:
+        with wave.open(str(path), "wb") as wf:
+            wf.setnchannels(1)
+            wf.setsampwidth(2)
+            wf.setframerate(16000)
+            wf.writeframes(b"\x01\x00" * n_samples)
+
+    # 1. probe_media_info & should_use_sequential_audio_read distinguish MP4/MOV video, audio-only, attached_pic, MKV.
+    monkeypatch.setattr(media_mod, "find_media_tool", lambda name, _p=None: Path(f"C:/bin/{name}.exe"))
+
+    def _probe_with(payload: dict[str, Any]) -> media_mod.MediaProbeInfo:
+        monkeypatch.setattr(
+            media_mod,
+            "run_cancellable_command",
+            lambda cmd, **_kw: subprocess.CompletedProcess(cmd, 0, stdout=json.dumps(payload), stderr=""),
+        )
+        return media_mod.probe_media_info(tmp_path / "sample-a.mp4")
+
+    mp4_video = _probe_with(
+        {
+            "format": {"duration": "120.0", "format_name": "mov,mp4,m4a,3gp,3g2,mj2"},
+            "streams": [
+                {"index": 0, "codec_type": "video", "disposition": {"attached_pic": 0}},
+                {"index": 1, "codec_type": "audio", "channels": 2},
+            ],
+        }
+    )
+    assert mp4_video.has_video_stream is True
+    assert media_mod.should_use_sequential_audio_read(mp4_video) is True
+
+    mp4_audio_only = _probe_with(
+        {
+            "format": {"duration": "120.0", "format_name": "mov,mp4,m4a,3gp,3g2,mj2"},
+            "streams": [{"index": 0, "codec_type": "audio", "channels": 2}],
+        }
+    )
+    assert mp4_audio_only.has_video_stream is False
+    assert media_mod.should_use_sequential_audio_read(mp4_audio_only) is False
+
+    mp4_cover_only = _probe_with(
+        {
+            "format": {"duration": "120.0", "format_name": "mov,mp4,m4a,3gp,3g2,mj2"},
+            "streams": [
+                {"index": 0, "codec_type": "audio", "channels": 2},
+                {"index": 1, "codec_type": "video", "disposition": {"attached_pic": 1}},
+            ],
+        }
+    )
+    assert mp4_cover_only.has_video_stream is False
+    assert media_mod.should_use_sequential_audio_read(mp4_cover_only) is False
+
+    mkv_video = _probe_with(
+        {
+            "format": {"duration": "120.0", "format_name": "matroska,webm"},
+            "streams": [
+                {"index": 0, "codec_type": "video", "disposition": {"attached_pic": 0}},
+                {"index": 1, "codec_type": "audio", "channels": 2},
+            ],
+        }
+    )
+    assert mkv_video.has_video_stream is True
+    assert media_mod.should_use_sequential_audio_read(mkv_video) is False
+
+    # 2. WAV validation: normal passes; -1 byte, -2 bytes, 0xFFFFFFFF header, and >= 4 GiB fail.
+    wav_ok = tmp_path / "ok.wav"
+    _write_valid_wav(wav_ok, 1600)
+    assert media_mod.is_valid_16k_wav(wav_ok) is True
+
+    raw_ok = wav_ok.read_bytes()
+    wav_m1 = tmp_path / "trunc1.wav"
+    wav_m1.write_bytes(raw_ok[:-1])
+    assert media_mod.is_valid_16k_wav(wav_m1) is False
+
+    wav_m2 = tmp_path / "trunc2.wav"
+    wav_m2.write_bytes(raw_ok[:-2])
+    assert media_mod.is_valid_16k_wav(wav_m2) is False
+
+    wav_ffff = tmp_path / "ffff.wav"
+    buf_ffff = bytearray(raw_ok)
+    data_idx = buf_ffff.index(b"data")
+    struct.pack_into("<I", buf_ffff, 4, 0xFFFFFFFF)
+    struct.pack_into("<I", buf_ffff, data_idx + 4, 0xFFFFFFFF)
+    wav_ffff.write_bytes(bytes(buf_ffff))
+    assert media_mod.is_valid_16k_wav(wav_ffff) is False
+
+    # 3. Sequential read appends `-map 0:V:0 -c:v copy -f null -`, monotonic progress, and whitelisted fallback.
+    seen_cmds: list[list[str]] = []
+    warns: list[str] = []
+    pcts: list[float] = []
+
+    def _fake_seq_fallback(cmd: list[str], **kw: Any) -> subprocess.CompletedProcess[str]:
+        seen_cmds.append(list(cmd))
+        on_line = kw.get("on_stdout_line")
+        on_poll = kw.get("on_poll")
+        if "-map" in cmd and "0:V:0" in cmd:
+            if on_line and on_poll:
+                on_line("out_time_us=11881625\n")
+                on_poll()
+                on_line("out_time_us=3000000\n")  # regressed out_time_us must not decrease progress
+                on_poll()
+            return subprocess.CompletedProcess(
+                cmd, 1, stdout="", stderr="[vost#1:0/copy] Non-monotonous DTS in output stream 1:0"
+            )
+        # Fallback sparse run succeeds.
+        partial_p = Path(cmd[-1])
+        _write_valid_wav(partial_p, 1600)
+        if on_line and on_poll:
+            on_line("out_time_us=12000000\n")
+            on_poll()
+        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+    monkeypatch.setattr(media_mod, "run_cancellable_command", _fake_seq_fallback)
+    # Pre-seed a truncated cached WAV to confirm automatic invalidation + re-extraction!
+    target_wav = tmp_path / "cached_bad.wav"
+    target_wav.write_bytes(raw_ok[:-1])
+    out = media_mod.extract_audio_16k_wav(
+        tmp_path / "sample-a.mp4",
+        target_wav,
+        sequential_video_read=True,
+        duration_s=12.0,
+        on_progress=pcts.append,
+        on_warning=warns.append,
+    )
+    assert out == target_wav.resolve()
+    assert media_mod.is_valid_16k_wav(target_wav) is True
+    assert len(seen_cmds) == 2
+    assert seen_cmds[0][-6:] == ["-map", "0:V:0", "-c:v", "copy", "-f", "null", "-"][-6:]
+    assert "0:V:0" in seen_cmds[0] and "0:V:0" not in seen_cmds[1]
+    assert any("自动回退" in w for w in warns)
+    # Monotonic progress: strictly non-decreasing, capped <= 0.99 before finish, 1.0 at end.
+    assert pcts[-1] == pytest.approx(1.0)
+    assert all(p <= 0.99 for p in pcts[:-1])
+    assert pcts == sorted(pcts)
+
+    # 4. Non-whitelisted errors (disk full, permission, unknown) must NOT trigger fallback re-read.
+    for bad_stderr in (
+        "Error writing trailer: No space left on device",
+        "Permission denied",
+        "Invalid data found when processing input",
+    ):
+        attempts = 0
+
+        def _fake_no_fallback(
+            cmd: list[str], *, _err: str = bad_stderr, **_kw: Any
+        ) -> subprocess.CompletedProcess[str]:
+            nonlocal attempts
+            attempts += 1
+            return subprocess.CompletedProcess(cmd, 1, stdout="", stderr=_err)
+
+        monkeypatch.setattr(media_mod, "run_cancellable_command", _fake_no_fallback)
+        with pytest.raises(AppError) as exc_nf:
+            media_mod.extract_audio_16k_wav(
+                tmp_path / "sample-a.mp4",
+                tmp_path / f"nf_{abs(hash(bad_stderr))}.wav",
+                sequential_video_read=True,
+            )
+        assert exc_nf.value.code == "AUDIO_EXTRACT_FAILED"
+        assert attempts == 1
+
+    # 5. >= 4 GiB partial WAV triggers clear diagnostic warning with duration/sizes/stderr and clean error.
+    big_warns: list[str] = []
+    big_target = tmp_path / "overflow.wav"
+    orig_stat = Path.stat
+
+    def _fake_big_ffmpeg(cmd: list[str], **_kw: Any) -> subprocess.CompletedProcess[str]:
+        partial_p = Path(cmd[-1])
+        _write_valid_wav(partial_p, 1600)
+        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="[wav @ 000] Filesize 4GB exceeded")
+
+    monkeypatch.setattr(media_mod, "run_cancellable_command", _fake_big_ffmpeg)
+
+    def _fake_stat(self: Path, *args: Any, **kwargs: Any) -> Any:
+        st = orig_stat(self, *args, **kwargs)
+        if self.name == f".{big_target.stem}.partial.wav":
+            import types
+
+            return types.SimpleNamespace(
+                st_mode=st.st_mode,
+                st_size=media_mod.WAV_MAX_STANDARD_BYTES + 123,
+            )
+        return st
+
+    monkeypatch.setattr(Path, "stat", _fake_stat)
+    with pytest.raises(AppError) as exc_4g:
+        media_mod.extract_audio_16k_wav(
+            tmp_path / "sample-b.mp4",
+            big_target,
+            duration_s=7200.0,
+            on_warning=big_warns.append,
+        )
+    assert exc_4g.value.code == "AUDIO_EXTRACT_FAILED"
+    assert "4 GiB" in exc_4g.value.user_message
+    assert any(
+        "source_duration=7200.00s" in w
+        and "theoretical_pcm=230400000 bytes" in w
+        and "Filesize 4GB exceeded" in w
+        for w in big_warns
+    )
+    assert not big_target.exists()

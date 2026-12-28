@@ -11,7 +11,7 @@ from typing import Any
 
 import numpy as np
 
-from core.errors import JobCancelledError
+from core.errors import AppError, JobCancelledError
 
 
 @dataclass(frozen=True)
@@ -66,8 +66,12 @@ def compute_wav_rms_envelope(
         while remaining > 0:
             to_read = min(remaining, block_frames)
             raw = wf.readframes(to_read)
-            if not raw:
-                break
+            expected = to_read * n_channels * sampwidth
+            if len(raw) != expected:
+                raise AppError(
+                    "AUDIO_CORRUPT",
+                    f"音频数据不完整，预期读取 {expected} 字节，实际读取 {len(raw)} 字节。",
+                )
             samples = np.frombuffer(raw, dtype=np.int16)
             if n_channels > 1:
                 samples = samples.reshape(-1, n_channels)[:, 0]

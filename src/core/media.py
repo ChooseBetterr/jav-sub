@@ -14,7 +14,7 @@ import time
 import wave
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 import numpy as np
 
@@ -77,6 +77,55 @@ class MediaProbeInfo:
     duration_s: float
     audio_streams: tuple[AudioStreamInfo, ...] = ()
     selected_audio: AudioStreamInfo | None = None
+    format_name: str = ""
+    has_video_stream: bool = False
+
+
+WAV_MAX_STANDARD_BYTES: int = 1 << 32
+_SEQUENTIAL_READ_FORMAT_TOKENS: frozenset[str] = frozenset(
+    {"mov", "mp4", "m4v", "3gp", "3g2", "mj2", "f4v"}
+)
+_NON_RETRYABLE_FFMPEG_ERRORS: tuple[str, ...] = (
+    "no space left",
+    "permission denied",
+    "access is denied",
+    "no such file or directory",
+    "cannot find the file",
+    "device is not ready",
+)
+_SEQUENTIAL_VIDEO_FALLBACK_PATTERNS: tuple[str, ...] = (
+    "matches no streams",
+    "value '0:v:0' for option 'map'",
+    "stream map '0:v:",
+    "output file -",
+    "output file #1",
+    "output stream 1:",
+    "in stream 1:",
+    "[vost#1:",
+    "[ost#1:",
+    "[out#1/",
+    "format 'null'",
+    "output format for '-'",
+    "mp4toannexb",
+)
+
+
+def should_use_sequential_audio_read(media_info: MediaProbeInfo) -> bool:
+    """Enable sequential video consumption for MP4/MOV-family containers with a real video track."""
+    if not media_info.has_video_stream:
+        return False
+    tokens = {tok.strip().lower() for tok in media_info.format_name.split(",") if tok.strip()}
+    return bool(tokens & _SEQUENTIAL_READ_FORMAT_TOKENS)
+
+
+def _is_video_stream_fallback_error(stderr: str) -> bool:
+    """Return True only when FFmpeg stderr clearly points to a video/null-output failure."""
+    lower = (stderr or "").lower()
+    if not lower:
+        return False
+    if any(marker in lower for marker in _NON_RETRYABLE_FFMPEG_ERRORS):
+        return False
+    return any(pattern in lower for pattern in _SEQUENTIAL_VIDEO_FALLBACK_PATTERNS)
 _REGISTERED_DLL_DIRS: dict[str, Any] = {}
 _DLL_LOCK = threading.Lock()
 
@@ -127,6 +176,8 @@ def run_cancellable_command(
     cancel_event: threading.Event | None = None,
     timeout_s: float | None = None,
     env: dict[str, str] | None = None,
+    on_stdout_line: Callable[[str], None] | None = None,
+    on_poll: Callable[[], None] | None = None,
 ) -> subprocess.CompletedProcess[str]:
     if cancel_event is not None and cancel_event.is_set():
         raise JobCancelledError("任务已取消")
@@ -146,6 +197,21 @@ def run_cancellable_command(
     out_chunks: list[str] = []
     err_chunks: list[str] = []
 
+    def _drain_stdout(stream: Any) -> None:
+        if stream is None:
+            return
+        try:
+            if on_stdout_line is not None:
+                for line in stream:
+                    try:
+                        on_stdout_line(line)
+                    except Exception:
+                        pass
+            else:
+                out_chunks.append(stream.read())
+        except Exception:
+            pass
+
     def _drain(stream: Any, sink: list[str]) -> None:
         if stream is None:
             return
@@ -154,7 +220,7 @@ def run_cancellable_command(
         except Exception:
             pass
 
-    t_out = threading.Thread(target=_drain, args=(proc.stdout, out_chunks), daemon=True)
+    t_out = threading.Thread(target=_drain_stdout, args=(proc.stdout,), daemon=True)
     t_err = threading.Thread(target=_drain, args=(proc.stderr, err_chunks), daemon=True)
     t_out.start()
     t_err.start()
@@ -175,6 +241,11 @@ def run_cancellable_command(
                     "MEDIA_TIMEOUT",
                     f"媒体处理命令执行超时（>{timeout_s:.0f}s）：{Path(cmd[0]).name}",
                 )
+            if on_poll is not None:
+                try:
+                    on_poll()
+                except Exception:
+                    pass
             time.sleep(0.1)
     except BaseException:
         if proc.poll() is None:
@@ -310,7 +381,7 @@ def probe_media_info(
             "-print_format",
             "json",
             "-show_entries",
-            "format=duration:stream=index,codec_type,codec_name,channels:stream_disposition=default,comment:stream_tags=language,title",
+            "format=duration,format_name:stream=index,codec_type,codec_name,channels:stream_disposition=default,comment,attached_pic:stream_tags=language,title",
             str(video_path),
         ],
         cancel_event=cancel_event,
@@ -324,7 +395,9 @@ def probe_media_info(
     except ValueError as exc:
         raise AppError("MEDIA_PROBE_FAILED", f"ffprobe 返回了无效的媒体元数据：{res.stdout[:120]!r}") from exc
 
-    raw_dur = (payload.get("format") or {}).get("duration")
+    fmt = payload.get("format") if isinstance(payload.get("format"), dict) else {}
+    raw_dur = fmt.get("duration")
+    format_name = str(fmt.get("format_name") or "").strip().lower()
     try:
         duration = float(raw_dur)
     except (TypeError, ValueError) as exc:
@@ -333,12 +406,20 @@ def probe_media_info(
         raise AppError("MEDIA_EMPTY", "视频时长为 0 秒，无法提取音轨。")
 
     streams: list[AudioStreamInfo] = []
+    has_video_stream = False
     audio_ord = 0
     for st in payload.get("streams") or []:
-        if not isinstance(st, dict) or st.get("codec_type") != "audio":
+        if not isinstance(st, dict):
+            continue
+        ctype = st.get("codec_type")
+        disp = st.get("disposition") if isinstance(st.get("disposition"), dict) else {}
+        if ctype == "video":
+            if not bool(disp.get("attached_pic")):
+                has_video_stream = True
+            continue
+        if ctype != "audio":
             continue
         tags = st.get("tags") if isinstance(st.get("tags"), dict) else {}
-        disp = st.get("disposition") if isinstance(st.get("disposition"), dict) else {}
         lang = str(tags.get("language") or tags.get("LANGUAGE") or "").strip().lower()
         title = str(tags.get("title") or tags.get("TITLE") or "").strip()
         streams.append(
@@ -357,7 +438,13 @@ def probe_media_info(
 
     stream_tuple = tuple(streams)
     selected = select_preferred_audio_stream(stream_tuple, preferred_lang=preferred_lang)
-    return MediaProbeInfo(duration_s=duration, audio_streams=stream_tuple, selected_audio=selected)
+    return MediaProbeInfo(
+        duration_s=duration,
+        audio_streams=stream_tuple,
+        selected_audio=selected,
+        format_name=format_name,
+        has_video_stream=has_video_stream,
+    )
 
 
 def probe_media_duration(
@@ -386,48 +473,42 @@ def is_valid_16k_wav(wav_path: Path) -> bool:
     if not wav_path.is_file():
         return False
     try:
+        if wav_path.stat().st_size >= WAV_MAX_STANDARD_BYTES:
+            return False
         with wave.open(str(wav_path), "rb") as wf:
-            return (
+            nframes = wf.getnframes()
+            if not (
                 wf.getnchannels() == 1
                 and wf.getsampwidth() == 2
                 and wf.getframerate() == 16000
-                and wf.getnframes() > 0
-            )
-    except (OSError, wave.Error):
+                and nframes > 0
+            ):
+                return False
+            wf.setpos(nframes - 1)
+            return len(wf.readframes(1)) == 2
+    except (OSError, wave.Error, RuntimeError, EOFError):
         return False
 
 
-def extract_audio_16k_wav(
+def _build_extract_audio_cmd(
+    ffmpeg: Path,
     video_path: Path,
-    output_wav: Path,
+    partial: Path,
     *,
-    paths: WorkspacePaths | None = None,
-    dynaudnorm: bool = True,
-    loudnorm: bool = False,
-    audio_stream_ordinal: int | None = None,
-    cancel_event: threading.Event | None = None,
-) -> Path:
-    """Extract 16 kHz mono PCM16 WAV via `.partial.wav` and publish atomically."""
-    target = Path(output_wav).resolve()
-    if is_valid_16k_wav(target):
-        return target
-
-    ffmpeg = find_media_tool("ffmpeg", paths)
-    target.parent.mkdir(parents=True, exist_ok=True)
-    partial = target.with_name(f".{target.stem}.partial.wav")
-    partial.unlink(missing_ok=True)
-
-    filters: list[str] = ["aresample=async=1:first_pts=0"]
-    if dynaudnorm:
-        filters.append("dynaudnorm=f=150:g=15")
-    elif loudnorm:
-        filters.append("loudnorm=I=-16:TP=-1.5:LRA=11")
-
+    filters: list[str],
+    audio_stream_ordinal: int | None,
+    sequential_video_read: bool,
+) -> list[str]:
     cmd = [
         str(ffmpeg),
         "-hide_banner",
         "-nostdin",
         "-y",
+        "-loglevel",
+        "warning",
+        "-progress",
+        "pipe:1",
+        "-nostats",
         "-i",
         str(video_path),
     ]
@@ -449,14 +530,159 @@ def extract_audio_16k_wav(
             str(partial),
         ]
     )
+    if sequential_video_read:
+        cmd.extend(["-map", "0:V:0", "-c:v", "copy", "-f", "null", "-"])
+    return cmd
+
+
+def extract_audio_16k_wav(
+    video_path: Path,
+    output_wav: Path,
+    *,
+    paths: WorkspacePaths | None = None,
+    dynaudnorm: bool = True,
+    loudnorm: bool = False,
+    audio_stream_ordinal: int | None = None,
+    sequential_video_read: bool = False,
+    duration_s: float | None = None,
+    on_progress: Callable[[float], None] | None = None,
+    on_warning: Callable[[str], None] | None = None,
+    stall_warn_s: float = 180.0,
+    cancel_event: threading.Event | None = None,
+) -> Path:
+    """Extract 16 kHz mono PCM16 WAV via `.partial.wav` and publish atomically."""
+    target = Path(output_wav).resolve()
+    if is_valid_16k_wav(target):
+        if on_progress is not None:
+            on_progress(1.0)
+        return target
+
+    ffmpeg = find_media_tool("ffmpeg", paths)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    partial = target.with_name(f".{target.stem}.partial.wav")
+    partial.unlink(missing_ok=True)
+
+    filters: list[str] = ["aresample=async=1:first_pts=0"]
+    if dynaudnorm:
+        filters.append("dynaudnorm=f=150:g=15")
+    elif loudnorm:
+        filters.append("loudnorm=I=-16:TP=-1.5:LRA=11")
+
+    dur_us = float(duration_s) * 1_000_000.0 if duration_s is not None and duration_s > 0 else 0.0
+    progress_lock = threading.Lock()
+    state = {
+        "max_out_time_us": 0,
+        "attempt_out_time_us": 0,
+        "last_advance_t": time.monotonic(),
+        "last_reported_pct": 0.0,
+        "last_reported_t": time.monotonic(),
+        "stall_warned": False,
+    }
+
+    def _emit_warn(msg: str) -> None:
+        logger.warning("%s", msg)
+        if on_warning is not None:
+            on_warning(msg)
+
+    def _on_stdout_line(raw_line: str) -> None:
+        line = raw_line.strip()
+        if not line.startswith("out_time_us="):
+            return
+        val_s = line.split("=", 1)[1].strip()
+        if val_s.lstrip("-").isdigit():
+            us = max(0, int(val_s))
+            with progress_lock:
+                if us > state["attempt_out_time_us"]:
+                    state["attempt_out_time_us"] = us
+                    state["last_advance_t"] = time.monotonic()
+                if us > state["max_out_time_us"]:
+                    state["max_out_time_us"] = us
+
+    def _on_poll() -> None:
+        now = time.monotonic()
+        with progress_lock:
+            cur_us = int(state["max_out_time_us"])
+            adv_t = float(state["last_advance_t"])
+            last_pct = float(state["last_reported_pct"])
+            last_t = float(state["last_reported_t"])
+            already_warned = bool(state["stall_warned"])
+
+        if on_progress is not None and dur_us > 0.0:
+            pct = min(0.99, cur_us / dur_us)
+            if pct > last_pct and (pct - last_pct >= 0.05 or now - last_t >= 2.0):
+                with progress_lock:
+                    state["last_reported_pct"] = pct
+                    state["last_reported_t"] = now
+                on_progress(pct)
+
+        if stall_warn_s > 0.0 and not already_warned and (now - adv_t) >= stall_warn_s:
+            with progress_lock:
+                state["stall_warned"] = True
+            _emit_warn(
+                f"音频提取已连续 {int(now - adv_t)} 秒未检测到进度推进，仍在等待读取完成（大文件或慢速存储可能需要较长时间）。"
+            )
+
+    def _run_attempt(use_sequential: bool) -> subprocess.CompletedProcess[str]:
+        partial.unlink(missing_ok=True)
+        with progress_lock:
+            state["attempt_out_time_us"] = 0
+            state["last_advance_t"] = time.monotonic()
+            state["stall_warned"] = False
+        cmd = _build_extract_audio_cmd(
+            ffmpeg,
+            video_path,
+            partial,
+            filters=filters,
+            audio_stream_ordinal=audio_stream_ordinal,
+            sequential_video_read=use_sequential,
+        )
+        return run_cancellable_command(
+            cmd,
+            cancel_event=cancel_event,
+            on_stdout_line=_on_stdout_line,
+            on_poll=_on_poll,
+        )
+
     try:
-        res = run_cancellable_command(cmd, cancel_event=cancel_event)
+        res = _run_attempt(sequential_video_read)
+        if res.returncode != 0 and sequential_video_read and _is_video_stream_fallback_error(res.stderr):
+            _emit_warn("顺序读取视频轨时遇到流兼容异常，自动回退常规音频提取模式重试。")
+            res = _run_attempt(False)
+
         if res.returncode != 0:
             detail = res.stderr.strip()[-280:]
             raise AppError("AUDIO_EXTRACT_FAILED", f"FFmpeg 提取音轨失败：{detail}")
+
+        partial_size = partial.stat().st_size if partial.is_file() else 0
+        expected_pcm = int(round(float(duration_s) * 16000 * 2)) if duration_s is not None and duration_s > 0 else None
+        if partial_size >= WAV_MAX_STANDARD_BYTES:
+            stderr_tail = res.stderr.strip()[-800:] or "(empty)"
+            dur_desc = f"{duration_s:.2f}s" if duration_s is not None else "unknown"
+            exp_desc = f"{expected_pcm} bytes" if expected_pcm is not None else "unknown"
+            _emit_warn(
+                f"提取音频超过 4 GiB WAV 上限：source_duration={dur_desc}, "
+                f"actual_wav={partial_size} bytes, theoretical_pcm={exp_desc}, "
+                f"ffmpeg_stderr={stderr_tail}"
+            )
+            raise AppError(
+                "AUDIO_EXTRACT_FAILED",
+                f"提取出的音频超过 4 GiB 标准 WAV 上限（实际 {partial_size / (1024**3):.2f} GiB），"
+                "可能由源视频起始时间戳或 PTS 异常导致。",
+            )
+
         if not is_valid_16k_wav(partial):
-            raise AppError("AUDIO_EXTRACT_FAILED", "提取出的音频为空或该视频不包含有效音轨。")
+            stderr_tail = res.stderr.strip()[-400:] or "(empty)"
+            logger.warning(
+                "Extracted WAV failed integrity validation: size=%d bytes, source_duration=%r, stderr=%s",
+                partial_size,
+                duration_s,
+                stderr_tail,
+            )
+            raise AppError("AUDIO_EXTRACT_FAILED", "提取出的音频为空、不完整或该视频不包含有效音轨。")
+
         replace_atomically(partial, target)
+        if on_progress is not None:
+            on_progress(1.0)
         return target
     except BaseException:
         partial.unlink(missing_ok=True)

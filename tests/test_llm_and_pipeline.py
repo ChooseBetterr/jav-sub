@@ -3061,3 +3061,87 @@ def test_cli_and_pipeline_audit_fixes(
         assert load_env.get("CUDA_DEVICE_ORDER") == "PCI_BUS_ID"
     finally:
         wm_r4.shutdown()
+
+
+def test_runner_sequential_audio_progress_and_unexpected_traceback_logging(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    import pipeline.runner as runner_mod
+    from core.events import EventBus, StageId
+    from core.media import MediaProbeInfo
+
+    ws = WorkspacePaths(tmp_path / "runner_diag_ws")
+    ws.ensure_runtime_dirs()
+    settings = SettingsManager(ws)
+    store = JobStore(ws.web_db_path)
+    bus = EventBus()
+    events: list[Any] = []
+    bus.subscribe_sync(events.append)
+    runner = PipelineRunner(ws, settings, store, event_bus=bus)
+
+    # 1. MP4 with real video enables sequential_video_read and formats extracting progress as `提取音频 45%`.
+    vid_mp4 = tmp_path / "sample-seq.mp4"
+    vid_mp4.write_bytes(b"fake-mp4")
+    seen_extract_kw: dict[str, Any] = {}
+
+    monkeypatch.setattr(
+        runner_mod,
+        "probe_media_info",
+        lambda *_a, **_kw: MediaProbeInfo(
+            duration_s=100.0,
+            format_name="mov,mp4,m4a,3gp,3g2,mj2",
+            has_video_stream=True,
+        ),
+    )
+
+    def _fake_extract_prog(_v: Path, out_wav: Path, **kw: Any) -> Path:
+        seen_extract_kw.update(kw)
+        on_prog = kw.get("on_progress")
+        if on_prog is not None:
+            on_prog(0.45)
+            on_prog(1.0)
+        out_wav.parent.mkdir(parents=True, exist_ok=True)
+        with wave.open(str(out_wav), "wb") as wf:
+            wf.setnchannels(1)
+            wf.setsampwidth(2)
+            wf.setframerate(16000)
+            wf.writeframes(np.zeros(16000 * 3, dtype=np.int16).tobytes())
+        return out_wav
+
+    monkeypatch.setattr(runner_mod, "extract_audio_16k_wav", _fake_extract_prog)
+    monkeypatch.setattr(
+        runner.asr_worker,
+        "transcribe_chunks",
+        lambda *_a, **_kw: [{"start": 0.2, "end": 2.0, "speaker": "S01", "text": "テスト"}],
+    )
+
+    ids, _, _ = store.submit_batch(
+        [NewJobRequest(video_path=vid_mp4, output_dir="", mode="ja_only", target_lang="简体中文", backend="llamacpp")]
+    )
+    res_ok = runner.execute_job(ids[0])
+    assert res_ok is not None and res_ok.status == "done"
+    assert seen_extract_kw.get("sequential_video_read") is True
+    assert seen_extract_kw.get("duration_s") == pytest.approx(100.0)
+    extract_labels = [ev.label for ev in events if ev.kind == "job" and ev.stage == StageId.EXTRACTING_AUDIO.value]
+    assert "提取音频" in extract_labels
+    assert "提取音频 45%" in extract_labels
+    assert "提取音频 100%" in extract_labels
+
+    # 2. Unexpected non-AppError exception writes full traceback to per-job `.run.log`.
+    vid_err = tmp_path / "sample-tb.mp4"
+    vid_err.write_bytes(b"fake-err-mp4")
+    monkeypatch.setattr(
+        runner_mod,
+        "extract_audio_16k_wav",
+        lambda *_a, **_kw: (_ for _ in ()).throw(ValueError("synthetic unexpected boom")),
+    )
+    ids2, _, _ = store.submit_batch(
+        [NewJobRequest(video_path=vid_err, output_dir="", mode="ja_only", target_lang="简体中文", backend="llamacpp")]
+    )
+    res_err = runner.execute_job(ids2[0])
+    assert res_err is not None and res_err.status == "failed" and res_err.error_code == "PIPELINE_ERROR"
+    run_log = ws.job_logs_dir / ids2[0] / f"{vid_err.stem}.run.log"
+    log_text = run_log.read_text(encoding="utf-8")
+    assert "Traceback (most recent call last):" in log_text
+    assert "ValueError: synthetic unexpected boom" in log_text
+    store.close()

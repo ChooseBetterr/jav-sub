@@ -6,6 +6,7 @@ import logging
 import shutil
 import threading
 import time
+import traceback
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -30,6 +31,7 @@ from core.media import (
     extract_audio_16k_wav,
     get_wav_duration,
     probe_media_info,
+    should_use_sequential_audio_read,
 )
 from core.paths import WorkspacePaths
 from core.settings import ConfigSnapshot, SettingsManager
@@ -165,7 +167,10 @@ class PipelineRunner:
 
         def _report_stage(stage: str, done: int = 0, total: int = 0) -> None:
             base_label = STAGE_LABELS.get(stage, stage)
-            label = f"{base_label} {done}/{total}" if total > 0 else base_label
+            if stage == StageId.EXTRACTING_AUDIO.value and total == 100:
+                label = f"{base_label} {min(100, max(0, done))}%" if done > 0 else base_label
+            else:
+                label = f"{base_label} {done}/{total}" if total > 0 else base_label
             pct = compute_overall_percent(
                 stage,
                 done,
@@ -344,17 +349,26 @@ class PipelineRunner:
                     )
                     publish_meta["audio_stream_ordinal"] = selected_ordinal
 
-                _report_stage(StageId.EXTRACTING_AUDIO.value, 0, 1)
+                _report_stage(StageId.EXTRACTING_AUDIO.value, 0, 100)
                 wav_name = (
                     f"{media_fp}.a{selected_ordinal}.wav"
                     if selected_ordinal is not None
                     else f"{media_fp}.wav"
                 )
                 wav_path = audio_tmp_dir / wav_name
+
+                def _on_extract_progress(frac: float) -> None:
+                    pct_units = max(0, min(100, int(round(frac * 100.0))))
+                    _report_stage(StageId.EXTRACTING_AUDIO.value, pct_units, 100)
+
                 extract_kw: dict[str, Any] = {
                     "paths": self.paths,
                     "dynaudnorm": bool(snapshot.get("AUDIO_DYNAUDNORM", True)),
                     "loudnorm": bool(snapshot.get("AUDIO_LOUDNORM", False)),
+                    "sequential_video_read": should_use_sequential_audio_read(media_info),
+                    "duration_s": duration_s,
+                    "on_progress": _on_extract_progress,
+                    "on_warning": lambda msg: _log(msg, level="warn"),
                     "cancel_event": cancel_event,
                 }
                 if selected_ordinal is not None:
@@ -534,6 +548,11 @@ class PipelineRunner:
             # Preserve `tmp/jobs/<id>/audio/` so failed runs can retry without re-extracting audio.
             code, user_msg = classify_job_error(exc)
             elapsed = round(time.perf_counter() - started_t, 2)
+            if not isinstance(exc, AppError):
+                tb_text = traceback.format_exc().rstrip()
+                if job_logger is not None:
+                    job_logger.error("Unexpected pipeline exception [%s]:\n%s", code, tb_text)
+                logger.exception("Unexpected pipeline exception for job %s [%s]", job_id, code)
             _log(f"任务失败 [{code}]：{user_msg}", level="stage-error")
             rec = self.store.finish_run(
                 job_id,
