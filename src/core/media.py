@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import math
 import os
 import re
 import shutil
@@ -70,6 +71,7 @@ class AudioStreamInfo:
     channels: int = 0
     is_default: bool = False
     is_comment: bool = False
+    duration_s: float | None = None
 
 
 @dataclass(frozen=True)
@@ -94,7 +96,6 @@ _NON_RETRYABLE_FFMPEG_ERRORS: tuple[str, ...] = (
     "device is not ready",
 )
 _SEQUENTIAL_VIDEO_FALLBACK_PATTERNS: tuple[str, ...] = (
-    "matches no streams",
     "value '0:v:0' for option 'map'",
     "stream map '0:v:",
     "output file -",
@@ -381,7 +382,7 @@ def probe_media_info(
             "-print_format",
             "json",
             "-show_entries",
-            "format=duration,format_name:stream=index,codec_type,codec_name,channels:stream_disposition=default,comment,attached_pic:stream_tags=language,title",
+            "format=duration,format_name:stream=index,codec_type,codec_name,channels,duration:stream_disposition=default,comment,attached_pic:stream_tags=language,title",
             str(video_path),
         ],
         cancel_event=cancel_event,
@@ -422,6 +423,15 @@ def probe_media_info(
         tags = st.get("tags") if isinstance(st.get("tags"), dict) else {}
         lang = str(tags.get("language") or tags.get("LANGUAGE") or "").strip().lower()
         title = str(tags.get("title") or tags.get("TITLE") or "").strip()
+        stream_dur: float | None = None
+        raw_stream_dur = st.get("duration")
+        if raw_stream_dur is not None:
+            try:
+                parsed_dur = float(raw_stream_dur)
+                if math.isfinite(parsed_dur) and parsed_dur > 0.0:
+                    stream_dur = parsed_dur
+            except (TypeError, ValueError):
+                stream_dur = None
         streams.append(
             AudioStreamInfo(
                 stream_index=int(st.get("index") or 0),
@@ -432,6 +442,7 @@ def probe_media_info(
                 channels=int(st.get("channels") or 0),
                 is_default=bool(disp.get("default")),
                 is_comment=bool(disp.get("comment")),
+                duration_s=stream_dur,
             )
         )
         audio_ord += 1
@@ -527,6 +538,8 @@ def _build_extract_audio_cmd(
             "16000",
             "-c:a",
             "pcm_s16le",
+            "-fs",
+            str(WAV_MAX_STANDARD_BYTES),
             str(partial),
         ]
     )
@@ -545,6 +558,7 @@ def extract_audio_16k_wav(
     audio_stream_ordinal: int | None = None,
     sequential_video_read: bool = False,
     duration_s: float | None = None,
+    audio_duration_s: float | None = None,
     on_progress: Callable[[float], None] | None = None,
     on_warning: Callable[[str], None] | None = None,
     stall_warn_s: float = 180.0,
@@ -681,6 +695,20 @@ def extract_audio_16k_wav(
             raise AppError("AUDIO_EXTRACT_FAILED", "提取出的音频为空、不完整或该视频不包含有效音轨。")
 
         replace_atomically(partial, target)
+        if (
+            audio_duration_s is not None
+            and math.isfinite(audio_duration_s)
+            and audio_duration_s >= 10.0
+        ):
+            wav_dur = get_wav_duration(target)
+            gap_s = audio_duration_s - wav_dur
+            if wav_dur > 0.0 and wav_dur < audio_duration_s * 0.90 and gap_s >= 5.0:
+                stderr_tail = res.stderr.strip()[-320:]
+                stderr_note = f"；FFmpeg 告警：{stderr_tail}" if stderr_tail else ""
+                _emit_warn(
+                    f"实际提取音频时长（{wav_dur:.1f}s）明显短于所选音轨声明时长（{audio_duration_s:.1f}s，"
+                    f"缺少 {gap_s:.1f}s），源视频可能不完整或存在损坏，将继续使用已提取音频生成字幕{stderr_note}"
+                )
         if on_progress is not None:
             on_progress(1.0)
         return target

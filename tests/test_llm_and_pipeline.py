@@ -3068,7 +3068,7 @@ def test_runner_sequential_audio_progress_and_unexpected_traceback_logging(
 ) -> None:
     import pipeline.runner as runner_mod
     from core.events import EventBus, StageId
-    from core.media import MediaProbeInfo
+    from core.media import AudioStreamInfo, MediaProbeInfo
 
     ws = WorkspacePaths(tmp_path / "runner_diag_ws")
     ws.ensure_runtime_dirs()
@@ -3084,11 +3084,14 @@ def test_runner_sequential_audio_progress_and_unexpected_traceback_logging(
     vid_mp4.write_bytes(b"fake-mp4")
     seen_extract_kw: dict[str, Any] = {}
 
+    aud0 = AudioStreamInfo(stream_index=1, audio_ordinal=0, language="jpn", duration_s=98.5)
     monkeypatch.setattr(
         runner_mod,
         "probe_media_info",
         lambda *_a, **_kw: MediaProbeInfo(
             duration_s=100.0,
+            audio_streams=(aud0,),
+            selected_audio=aud0,
             format_name="mov,mp4,m4a,3gp,3g2,mj2",
             has_video_stream=True,
         ),
@@ -3122,6 +3125,7 @@ def test_runner_sequential_audio_progress_and_unexpected_traceback_logging(
     assert res_ok is not None and res_ok.status == "done"
     assert seen_extract_kw.get("sequential_video_read") is True
     assert seen_extract_kw.get("duration_s") == pytest.approx(100.0)
+    assert seen_extract_kw.get("audio_duration_s") == pytest.approx(98.5)
     extract_labels = [ev.label for ev in events if ev.kind == "job" and ev.stage == StageId.EXTRACTING_AUDIO.value]
     assert "提取音频" in extract_labels
     assert "提取音频 45%" in extract_labels

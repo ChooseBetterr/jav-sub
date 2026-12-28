@@ -367,6 +367,7 @@ class PipelineRunner:
                     "loudnorm": bool(snapshot.get("AUDIO_LOUDNORM", False)),
                     "sequential_video_read": should_use_sequential_audio_read(media_info),
                     "duration_s": duration_s,
+                    "audio_duration_s": selected_audio.duration_s if selected_audio is not None else None,
                     "on_progress": _on_extract_progress,
                     "on_warning": lambda msg: _log(msg, level="warn"),
                     "cancel_event": cancel_event,

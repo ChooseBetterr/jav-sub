@@ -2089,12 +2089,18 @@ def test_sequential_read_selection_fallback_progress_and_wav_validation(
             "format": {"duration": "120.0", "format_name": "mov,mp4,m4a,3gp,3g2,mj2"},
             "streams": [
                 {"index": 0, "codec_type": "video", "disposition": {"attached_pic": 0}},
-                {"index": 1, "codec_type": "audio", "channels": 2},
+                {"index": 1, "codec_type": "audio", "channels": 2, "duration": "119.5"},
+                {"index": 2, "codec_type": "audio", "channels": 2, "duration": "N/A"},
+                {"index": 3, "codec_type": "audio", "channels": 2, "duration": "NaN"},
+                {"index": 4, "codec_type": "audio", "channels": 2, "duration": "inf"},
+                {"index": 5, "codec_type": "audio", "channels": 2},
             ],
         }
     )
     assert mp4_video.has_video_stream is True
     assert media_mod.should_use_sequential_audio_read(mp4_video) is True
+    assert mp4_video.audio_streams[0].duration_s == pytest.approx(119.5)
+    assert [s.duration_s for s in mp4_video.audio_streams[1:]] == [None, None, None, None]
 
     mp4_audio_only = _probe_with(
         {
@@ -2193,6 +2199,9 @@ def test_sequential_read_selection_fallback_progress_and_wav_validation(
     assert media_mod.is_valid_16k_wav(target_wav) is True
     assert len(seen_cmds) == 2
     assert seen_cmds[0][-6:] == ["-map", "0:V:0", "-c:v", "copy", "-f", "null", "-"][-6:]
+    assert "-fs" in seen_cmds[0]
+    assert seen_cmds[0][seen_cmds[0].index("-fs") + 1] == str(media_mod.WAV_MAX_STANDARD_BYTES)
+    assert "-fs" in seen_cmds[1]
     assert "0:V:0" in seen_cmds[0] and "0:V:0" not in seen_cmds[1]
     assert any("自动回退" in w for w in warns)
     # Monotonic progress: strictly non-decreasing, capped <= 0.99 before finish, 1.0 at end.
@@ -2200,10 +2209,11 @@ def test_sequential_read_selection_fallback_progress_and_wav_validation(
     assert all(p <= 0.99 for p in pcts[:-1])
     assert pcts == sorted(pcts)
 
-    # 4. Non-whitelisted errors (disk full, permission, unknown) must NOT trigger fallback re-read.
+    # 4. Non-whitelisted errors (disk full, permission, audio-track map error, unknown) must NOT trigger fallback.
     for bad_stderr in (
         "Error writing trailer: No space left on device",
         "Permission denied",
+        "Stream map '' matches no streams.\nFailed to set value '0:a:9' for option 'map': Invalid argument",
         "Invalid data found when processing input",
     ):
         attempts = 0
@@ -2265,3 +2275,40 @@ def test_sequential_read_selection_fallback_progress_and_wav_validation(
         for w in big_warns
     )
     assert not big_target.exists()
+
+    # 6. Truncated source audio warning: warn-only when WAV is significantly shorter than audio stream duration.
+    monkeypatch.setattr(Path, "stat", orig_stat)
+
+    def _fake_short_wav_ffmpeg(cmd: list[str], **_kw: Any) -> subprocess.CompletedProcess[str]:
+        partial_p = Path(cmd[-1])
+        _write_valid_wav(partial_p, 16000 * 6)  # 6.0s extracted
+        return subprocess.CompletedProcess(
+            cmd, 0, stdout="", stderr="Packet corrupt (stream = 0, dts = 92672)."
+        )
+
+    monkeypatch.setattr(media_mod, "run_cancellable_command", _fake_short_wav_ffmpeg)
+    short_warns: list[str] = []
+    short_target = tmp_path / "short_warn.wav"
+    res_short = media_mod.extract_audio_16k_wav(
+        tmp_path / "truncated.mp4",
+        short_target,
+        duration_s=12.0,
+        audio_duration_s=12.0,
+        on_warning=short_warns.append,
+    )
+    assert res_short == short_target.resolve()
+    assert media_mod.is_valid_16k_wav(short_target) is True
+    assert any("6.0s" in w and "12.0s" in w and "Packet corrupt" in w for w in short_warns)
+
+    # Missing/non-finite or within-tolerance audio_duration_s must skip warning cleanly.
+    for benign_dur in (None, float("nan"), float("inf"), 6.2):
+        no_warns: list[str] = []
+        benign_target = tmp_path / f"benign_{benign_dur}.wav"
+        media_mod.extract_audio_16k_wav(
+            tmp_path / "ok.mp4",
+            benign_target,
+            duration_s=12.0,
+            audio_duration_s=benign_dur,
+            on_warning=no_warns.append,
+        )
+        assert no_warns == []
