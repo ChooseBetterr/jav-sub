@@ -566,7 +566,31 @@ def extract_audio_16k_wav(
 ) -> Path:
     """Extract 16 kHz mono PCM16 WAV via `.partial.wav` and publish atomically."""
     target = Path(output_wav).resolve()
+
+    def _emit_warn(msg: str) -> None:
+        logger.warning("%s", msg)
+        if on_warning is not None:
+            on_warning(msg)
+
+    def _warn_if_audio_short(wav_file: Path, stderr_text: str = "") -> None:
+        if (
+            audio_duration_s is None
+            or not math.isfinite(audio_duration_s)
+            or audio_duration_s < 10.0
+        ):
+            return
+        wav_dur = get_wav_duration(wav_file)
+        gap_s = audio_duration_s - wav_dur
+        if wav_dur > 0.0 and wav_dur < audio_duration_s * 0.90 and gap_s >= 5.0:
+            stderr_tail = stderr_text.strip()[-320:]
+            stderr_note = f"；FFmpeg 告警：{stderr_tail}" if stderr_tail else ""
+            _emit_warn(
+                f"实际提取音频时长（{wav_dur:.1f}s）明显短于所选音轨声明时长（{audio_duration_s:.1f}s，"
+                f"缺少 {gap_s:.1f}s），源视频可能不完整或存在损坏，将继续使用已提取音频生成字幕{stderr_note}"
+            )
+
     if is_valid_16k_wav(target):
+        _warn_if_audio_short(target)
         if on_progress is not None:
             on_progress(1.0)
         return target
@@ -592,11 +616,6 @@ def extract_audio_16k_wav(
         "last_reported_t": time.monotonic(),
         "stall_warned": False,
     }
-
-    def _emit_warn(msg: str) -> None:
-        logger.warning("%s", msg)
-        if on_warning is not None:
-            on_warning(msg)
 
     def _on_stdout_line(raw_line: str) -> None:
         line = raw_line.strip()
@@ -695,20 +714,7 @@ def extract_audio_16k_wav(
             raise AppError("AUDIO_EXTRACT_FAILED", "提取出的音频为空、不完整或该视频不包含有效音轨。")
 
         replace_atomically(partial, target)
-        if (
-            audio_duration_s is not None
-            and math.isfinite(audio_duration_s)
-            and audio_duration_s >= 10.0
-        ):
-            wav_dur = get_wav_duration(target)
-            gap_s = audio_duration_s - wav_dur
-            if wav_dur > 0.0 and wav_dur < audio_duration_s * 0.90 and gap_s >= 5.0:
-                stderr_tail = res.stderr.strip()[-320:]
-                stderr_note = f"；FFmpeg 告警：{stderr_tail}" if stderr_tail else ""
-                _emit_warn(
-                    f"实际提取音频时长（{wav_dur:.1f}s）明显短于所选音轨声明时长（{audio_duration_s:.1f}s，"
-                    f"缺少 {gap_s:.1f}s），源视频可能不完整或存在损坏，将继续使用已提取音频生成字幕{stderr_note}"
-                )
+        _warn_if_audio_short(target, res.stderr)
         if on_progress is not None:
             on_progress(1.0)
         return target

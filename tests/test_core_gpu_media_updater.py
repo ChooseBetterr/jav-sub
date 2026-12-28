@@ -2300,6 +2300,27 @@ def test_sequential_read_selection_fallback_progress_and_wav_validation(
     assert media_mod.is_valid_16k_wav(short_target) is True
     assert any("6.0s" in w and "12.0s" in w and "Packet corrupt" in w for w in short_warns)
 
+    # Reusing the cached truncated WAV still emits the shortfall warning without invoking FFmpeg.
+    cache_warns: list[str] = []
+    cache_pcts: list[float] = []
+    monkeypatch.setattr(
+        media_mod,
+        "run_cancellable_command",
+        lambda *_a, **_kw: (_ for _ in ()).throw(AssertionError("cache hit should not invoke ffmpeg")),
+    )
+    res_cached = media_mod.extract_audio_16k_wav(
+        tmp_path / "truncated.mp4",
+        short_target,
+        duration_s=12.0,
+        audio_duration_s=12.0,
+        on_progress=cache_pcts.append,
+        on_warning=cache_warns.append,
+    )
+    assert res_cached == short_target.resolve()
+    assert cache_pcts == [1.0]
+    assert any("6.0s" in w and "12.0s" in w for w in cache_warns)
+    monkeypatch.setattr(media_mod, "run_cancellable_command", _fake_short_wav_ffmpeg)
+
     # Missing/non-finite or within-tolerance audio_duration_s must skip warning cleanly.
     for benign_dur in (None, float("nan"), float("inf"), 6.2):
         no_warns: list[str] = []
