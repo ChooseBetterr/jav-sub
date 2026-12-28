@@ -84,6 +84,9 @@ class MediaProbeInfo:
 
 
 WAV_MAX_STANDARD_BYTES: int = 1 << 32
+RAW_PCM_SWITCH_BYTES: int = int(3.5 * (1 << 30))
+RAW_PCM_MAX_BYTES: int = 16 * (1 << 30)
+RAW_PCM_DISK_MARGIN_BYTES: int = 256 * (1 << 20)
 _SEQUENTIAL_READ_FORMAT_TOKENS: frozenset[str] = frozenset(
     {"mov", "mp4", "m4v", "3gp", "3g2", "mj2", "f4v"}
 )
@@ -117,6 +120,117 @@ def should_use_sequential_audio_read(media_info: MediaProbeInfo) -> bool:
         return False
     tokens = {tok.strip().lower() for tok in media_info.format_name.split(",") if tok.strip()}
     return bool(tokens & _SEQUENTIAL_READ_FORMAT_TOKENS)
+
+
+def _effective_pcm_estimate_bytes(
+    duration_s: float | None,
+    audio_duration_s: float | None = None,
+) -> int | None:
+    candidates = [
+        float(d)
+        for d in (duration_s, audio_duration_s)
+        if d is not None and math.isfinite(d) and d > 0.0
+    ]
+    if not candidates:
+        return None
+    return int(round(max(candidates) * 16000 * 2))
+
+
+def should_use_raw_pcm_audio(
+    duration_s: float | None,
+    audio_duration_s: float | None = None,
+) -> bool:
+    """Switch to headerless 16 kHz mono PCM16 (`.pcm`) when audio approaches the 4 GiB WAV ceiling."""
+    est = _effective_pcm_estimate_bytes(duration_s, audio_duration_s)
+    return est is not None and est >= RAW_PCM_SWITCH_BYTES
+
+
+def _compute_audio_fs_limit(
+    *,
+    raw_pcm: bool,
+    duration_s: float | None,
+    audio_duration_s: float | None = None,
+) -> int:
+    if not raw_pcm:
+        return WAV_MAX_STANDARD_BYTES
+    est = _effective_pcm_estimate_bytes(duration_s, audio_duration_s) or RAW_PCM_SWITCH_BYTES
+    dynamic = max(WAV_MAX_STANDARD_BYTES, int(est * 1.25) + (64 * 1024 * 1024))
+    return min(RAW_PCM_MAX_BYTES, dynamic)
+
+
+def _check_audio_extract_disk_space(target_dir: Path, required_bytes: int) -> int | None:
+    """Verify disk free space for ultra-long audio and return safe write ceiling (`free - margin`)."""
+    probe_dir = Path(target_dir).expanduser().resolve()
+    while not probe_dir.exists() and probe_dir.parent != probe_dir:
+        probe_dir = probe_dir.parent
+    try:
+        usage = shutil.disk_usage(probe_dir)
+    except OSError:
+        return None
+    needed = int(required_bytes) + RAW_PCM_DISK_MARGIN_BYTES
+    if int(usage.free) < needed:
+        need_gb = needed / (1024**3)
+        free_gb = usage.free / (1024**3)
+        raise AppError(
+            "INSUFFICIENT_DISK_SPACE",
+            f"临时目录所在磁盘剩余空间不足（提取超长音频需约 {need_gb:.2f} GiB，当前可用 {free_gb:.2f} GiB）。",
+        )
+    return max(0, int(usage.free) - RAW_PCM_DISK_MARGIN_BYTES)
+
+
+class _RawPcm16Reader:
+    """Minimal `wave.Wave_read`-compatible reader for headerless 16 kHz mono s16le `.pcm` files."""
+
+    def __init__(self, path: Path) -> None:
+        self._fh = Path(path).open("rb")
+        self._fh.seek(0, os.SEEK_END)
+        self._byte_size = int(self._fh.tell())
+        self._fh.seek(0, os.SEEK_SET)
+        self._nframes = (self._byte_size + 1) // 2
+        self._pos = 0
+
+    def __enter__(self) -> _RawPcm16Reader:
+        return self
+
+    def __exit__(self, *_exc: object) -> None:
+        self.close()
+
+    def close(self) -> None:
+        self._fh.close()
+
+    def getnchannels(self) -> int:
+        return 1
+
+    def getsampwidth(self) -> int:
+        return 2
+
+    def getframerate(self) -> int:
+        return 16000
+
+    def getnframes(self) -> int:
+        return self._nframes
+
+    def setpos(self, pos: int) -> None:
+        if pos < 0 or pos > self._nframes:
+            raise wave.Error("position not in range")
+        self._fh.seek(int(pos) * 2, os.SEEK_SET)
+        self._pos = int(pos)
+
+    def readframes(self, nframes: int) -> bytes:
+        take = max(0, min(int(nframes), self._nframes - self._pos))
+        if take <= 0:
+            return b""
+        data = self._fh.read(take * 2)
+        self._pos += len(data) // 2
+        return data
+
+
+def open_pcm16_audio(audio_path: Path | str) -> Any:
+    """Open a 16 kHz PCM16 audio file (`.wav` via `wave.open`, or headerless `.pcm`)."""
+    p = Path(audio_path)
+    if p.suffix.lower() == ".pcm":
+        return _RawPcm16Reader(p)
+    return wave.open(str(p), "rb")
 
 
 def _is_video_stream_fallback_error(stderr: str) -> bool:
@@ -474,17 +588,22 @@ def probe_media_duration(
 
 
 def get_wav_duration(wav_path: Path) -> float:
-    with wave.open(str(wav_path), "rb") as wf:
+    with open_pcm16_audio(wav_path) as wf:
         frames = wf.getnframes()
         rate = wf.getframerate()
     return float(frames) / float(rate) if rate > 0 else 0.0
 
 
-def is_valid_16k_wav(wav_path: Path) -> bool:
+def is_valid_16k_wav(wav_path: Path, *, max_bytes: int | None = None) -> bool:
     if not wav_path.is_file():
         return False
     try:
-        if wav_path.stat().st_size >= WAV_MAX_STANDARD_BYTES:
+        file_size = wav_path.stat().st_size
+        if wav_path.suffix.lower() == ".pcm":
+            limit = max_bytes if max_bytes is not None else RAW_PCM_MAX_BYTES
+            return file_size > 0 and (file_size % 2 == 0) and file_size < limit
+        limit = max_bytes if max_bytes is not None else WAV_MAX_STANDARD_BYTES
+        if file_size >= limit:
             return False
         with wave.open(str(wav_path), "rb") as wf:
             nframes = wf.getnframes()
@@ -509,6 +628,8 @@ def _build_extract_audio_cmd(
     filters: list[str],
     audio_stream_ordinal: int | None,
     sequential_video_read: bool,
+    raw_pcm: bool = False,
+    fs_limit: int = WAV_MAX_STANDARD_BYTES,
 ) -> list[str]:
     cmd = [
         str(ffmpeg),
@@ -538,11 +659,11 @@ def _build_extract_audio_cmd(
             "16000",
             "-c:a",
             "pcm_s16le",
-            "-fs",
-            str(WAV_MAX_STANDARD_BYTES),
-            str(partial),
         ]
     )
+    if raw_pcm:
+        cmd.extend(["-f", "s16le"])
+    cmd.extend(["-fs", str(fs_limit), str(partial)])
     if sequential_video_read:
         cmd.extend(["-map", "0:V:0", "-c:v", "copy", "-f", "null", "-"])
     return cmd
@@ -566,6 +687,12 @@ def extract_audio_16k_wav(
 ) -> Path:
     """Extract 16 kHz mono PCM16 WAV via `.partial.wav` and publish atomically."""
     target = Path(output_wav).resolve()
+    raw_pcm = target.suffix.lower() == ".pcm"
+    fs_limit = _compute_audio_fs_limit(
+        raw_pcm=raw_pcm,
+        duration_s=duration_s,
+        audio_duration_s=audio_duration_s,
+    )
 
     def _emit_warn(msg: str) -> None:
         logger.warning("%s", msg)
@@ -589,7 +716,7 @@ def extract_audio_16k_wav(
                 f"缺少 {gap_s:.1f}s），源视频可能不完整或存在损坏，将继续使用已提取音频生成字幕{stderr_note}"
             )
 
-    if is_valid_16k_wav(target):
+    if is_valid_16k_wav(target, max_bytes=fs_limit):
         _warn_if_audio_short(target)
         if on_progress is not None:
             on_progress(1.0)
@@ -597,8 +724,14 @@ def extract_audio_16k_wav(
 
     ffmpeg = find_media_tool("ffmpeg", paths)
     target.parent.mkdir(parents=True, exist_ok=True)
-    partial = target.with_name(f".{target.stem}.partial.wav")
+    partial = target.with_name(f".{target.stem}.partial{target.suffix}")
     partial.unlink(missing_ok=True)
+    if raw_pcm:
+        est_bytes = _effective_pcm_estimate_bytes(duration_s, audio_duration_s) or RAW_PCM_SWITCH_BYTES
+        required = min(est_bytes + (16 * 1024 * 1024), fs_limit)
+        safe_free = _check_audio_extract_disk_space(target.parent, required)
+        if safe_free is not None:
+            fs_limit = min(fs_limit, safe_free)
 
     filters: list[str] = ["aresample=async=1:first_pts=0"]
     if dynaudnorm:
@@ -668,6 +801,8 @@ def extract_audio_16k_wav(
             filters=filters,
             audio_stream_ordinal=audio_stream_ordinal,
             sequential_video_read=use_sequential,
+            raw_pcm=raw_pcm,
+            fs_limit=fs_limit,
         )
         return run_cancellable_command(
             cmd,
@@ -687,26 +822,33 @@ def extract_audio_16k_wav(
             raise AppError("AUDIO_EXTRACT_FAILED", f"FFmpeg 提取音轨失败：{detail}")
 
         partial_size = partial.stat().st_size if partial.is_file() else 0
-        expected_pcm = int(round(float(duration_s) * 16000 * 2)) if duration_s is not None and duration_s > 0 else None
-        if partial_size >= WAV_MAX_STANDARD_BYTES:
+        expected_pcm = _effective_pcm_estimate_bytes(duration_s, audio_duration_s)
+        if partial_size >= fs_limit:
             stderr_tail = res.stderr.strip()[-800:] or "(empty)"
             dur_desc = f"{duration_s:.2f}s" if duration_s is not None else "unknown"
             exp_desc = f"{expected_pcm} bytes" if expected_pcm is not None else "unknown"
+            limit_label = "安全体积" if raw_pcm else "4 GiB WAV "
             _emit_warn(
-                f"提取音频超过 4 GiB WAV 上限：source_duration={dur_desc}, "
+                f"提取音频超过 {limit_label}上限：source_duration={dur_desc}, "
                 f"actual_wav={partial_size} bytes, theoretical_pcm={exp_desc}, "
-                f"ffmpeg_stderr={stderr_tail}"
+                f"fs_limit={fs_limit} bytes, ffmpeg_stderr={stderr_tail}"
             )
+            if raw_pcm:
+                raise AppError(
+                    "AUDIO_EXTRACT_FAILED",
+                    f"提取出的原始音频超过安全体积上限（实际 {partial_size / (1024**3):.2f} GiB / "
+                    f"上限 {fs_limit / (1024**3):.2f} GiB），可能由源视频时间戳异常或超长时长导致。",
+                )
             raise AppError(
                 "AUDIO_EXTRACT_FAILED",
                 f"提取出的音频超过 4 GiB 标准 WAV 上限（实际 {partial_size / (1024**3):.2f} GiB），"
-                "可能由源视频起始时间戳或 PTS 异常导致。",
+                "可能由源视频超长时长或起始时间戳/PTS 异常导致。",
             )
 
-        if not is_valid_16k_wav(partial):
+        if not is_valid_16k_wav(partial, max_bytes=fs_limit):
             stderr_tail = res.stderr.strip()[-400:] or "(empty)"
             logger.warning(
-                "Extracted WAV failed integrity validation: size=%d bytes, source_duration=%r, stderr=%s",
+                "Extracted audio failed integrity validation: size=%d bytes, source_duration=%r, stderr=%s",
                 partial_size,
                 duration_s,
                 stderr_tail,
@@ -729,8 +871,8 @@ def load_wav_16k_float32(
     start_frame: int | None = None,
     end_frame: int | None = None,
 ) -> np.ndarray:
-    """Load a PCM WAV file (or frame slice) into a 1-D 16 kHz float32 array in [-1, 1]."""
-    with wave.open(str(wav_path), "rb") as wf:
+    """Load a PCM WAV or headerless 16 kHz `.pcm` file (or frame slice) into a 1-D 16 kHz float32 array in [-1, 1]."""
+    with open_pcm16_audio(wav_path) as wf:
         channels = wf.getnchannels()
         sampwidth = wf.getsampwidth()
         rate = wf.getframerate()

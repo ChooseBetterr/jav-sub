@@ -31,6 +31,7 @@ from core.media import (
     extract_audio_16k_wav,
     get_wav_duration,
     probe_media_info,
+    should_use_raw_pcm_audio,
     should_use_sequential_audio_read,
 )
 from core.paths import WorkspacePaths
@@ -350,12 +351,20 @@ class PipelineRunner:
                     publish_meta["audio_stream_ordinal"] = selected_ordinal
 
                 _report_stage(StageId.EXTRACTING_AUDIO.value, 0, 100)
+                audio_dur = selected_audio.duration_s if selected_audio is not None else None
+                use_raw_pcm = should_use_raw_pcm_audio(duration_s, audio_dur)
+                audio_ext = ".pcm" if use_raw_pcm else ".wav"
                 wav_name = (
-                    f"{media_fp}.a{selected_ordinal}.wav"
+                    f"{media_fp}.a{selected_ordinal}{audio_ext}"
                     if selected_ordinal is not None
-                    else f"{media_fp}.wav"
+                    else f"{media_fp}{audio_ext}"
                 )
                 wav_path = audio_tmp_dir / wav_name
+                if use_raw_pcm:
+                    est_hours = max(duration_s, audio_dur or 0.0) / 3600.0
+                    _log(
+                        f"源视频时长约 {est_hours:.1f} 小时，自动切换原始 PCM16 提取以突破 4 GiB WAV 上限"
+                    )
 
                 def _on_extract_progress(frac: float) -> None:
                     pct_units = max(0, min(100, int(round(frac * 100.0))))
@@ -367,7 +376,7 @@ class PipelineRunner:
                     "loudnorm": bool(snapshot.get("AUDIO_LOUDNORM", False)),
                     "sequential_video_read": should_use_sequential_audio_read(media_info),
                     "duration_s": duration_s,
-                    "audio_duration_s": selected_audio.duration_s if selected_audio is not None else None,
+                    "audio_duration_s": audio_dur,
                     "on_progress": _on_extract_progress,
                     "on_warning": lambda msg: _log(msg, level="warn"),
                     "cancel_event": cancel_event,

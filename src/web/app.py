@@ -677,11 +677,18 @@ def create_app(
         if job is None:
             raise HTTPException(404, "找不到对应任务")
         spath = Path(job["output_path"])
-        target = spath if spath.exists() else Path(job["video_path"])
+        vpath = Path(job["video_path"])
+
+        def _resolve_and_reveal() -> None:
+            target = spath if spath.exists() else vpath
+            reveal_in_folder(target)
+
         try:
-            await asyncio.to_thread(reveal_in_folder, target)
+            await asyncio.to_thread(_resolve_and_reveal)
         except FileNotFoundError as exc:
             raise HTTPException(404, str(exc)) from exc
+        except OSError as exc:
+            raise HTTPException(400, str(exc)) from exc
         return {"ok": True}
 
     # --- Online Self-Updater Routes ------------------------------------------
@@ -758,6 +765,8 @@ def create_app(
             await asyncio.to_thread(reveal_in_folder, models_dir)
         except FileNotFoundError as exc:
             raise HTTPException(404, str(exc)) from exc
+        except OSError as exc:
+            raise HTTPException(400, str(exc)) from exc
         return {"ok": True}
 
     # --- SSE Event Stream ----------------------------------------------------

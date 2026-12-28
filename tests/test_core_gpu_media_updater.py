@@ -2333,3 +2333,133 @@ def test_sequential_read_selection_fallback_progress_and_wav_validation(
             on_warning=no_warns.append,
         )
         assert no_warns == []
+
+
+def test_raw_pcm16_ultralong_selection_disk_check_fs_cap_and_loader(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    import shutil
+    import subprocess
+    import wave
+
+    import numpy as np
+
+    from core import media as media_mod
+    from core.errors import AppError
+
+    # 1. Selection & dynamic -fs cap.
+    assert media_mod.should_use_raw_pcm_audio(7200.0, 7200.0) is False
+    assert media_mod.should_use_raw_pcm_audio(None, float("nan")) is False
+    assert media_mod.should_use_raw_pcm_audio(172502.64, 172502.64) is True  # 47.92h (~5.14 GiB)
+
+    lim_wav = media_mod._compute_audio_fs_limit(raw_pcm=False, duration_s=7200.0)
+    assert lim_wav == media_mod.WAV_MAX_STANDARD_BYTES
+    lim_48h = media_mod._compute_audio_fs_limit(raw_pcm=True, duration_s=172502.64)
+    assert media_mod.WAV_MAX_STANDARD_BYTES < lim_48h < media_mod.RAW_PCM_MAX_BYTES
+    lim_huge = media_mod._compute_audio_fs_limit(raw_pcm=True, duration_s=5_000_000.0)
+    assert lim_huge == media_mod.RAW_PCM_MAX_BYTES
+
+    # 2. Stale `.partial.pcm` is cleaned BEFORE checking free space; insufficient space aborts before FFmpeg.
+    stale_partial = tmp_path / ".mega.partial.pcm"
+    stale_partial.write_bytes(b"stale-leftover")
+    stale_existed_at_disk_check: list[bool] = []
+    monkeypatch.setattr(media_mod, "find_media_tool", lambda name, _p=None: Path(f"C:/bin/{name}.exe"))
+
+    def _low_disk_usage(_p: Path) -> Any:
+        stale_existed_at_disk_check.append(stale_partial.exists())
+        return shutil._ntuple_diskusage(10 * (1 << 30), 9 * (1 << 30), 1 * (1 << 30))
+
+    monkeypatch.setattr(shutil, "disk_usage", _low_disk_usage)
+    monkeypatch.setattr(
+        media_mod,
+        "run_cancellable_command",
+        lambda *_a, **_kw: (_ for _ in ()).throw(AssertionError("ffmpeg must not run when disk space is insufficient")),
+    )
+    with pytest.raises(AppError) as exc_space:
+        media_mod.extract_audio_16k_wav(
+            tmp_path / "mega.mp4",
+            tmp_path / "mega.pcm",
+            duration_s=172502.64,
+            audio_duration_s=172502.64,
+        )
+    assert exc_space.value.code == "INSUFFICIENT_DISK_SPACE"
+    assert stale_existed_at_disk_check == [False]
+    assert not stale_partial.exists()
+
+    # 3. Raw `.pcm` extraction passes `-f s16le` + dynamic `-fs`, validates alignment, and matches WAV loader.
+    monkeypatch.setattr(
+        shutil,
+        "disk_usage",
+        lambda _p: shutil._ntuple_diskusage(100 * (1 << 30), 10 * (1 << 30), 90 * (1 << 30)),
+    )
+    pcm_samples = np.arange(-8000, 8000, dtype="<i2")
+    pcm_bytes = pcm_samples.tobytes()
+    seen_pcm_cmd: list[str] = []
+
+    def _fake_pcm_ffmpeg(cmd: list[str], **_kw: Any) -> subprocess.CompletedProcess[str]:
+        seen_pcm_cmd.extend(cmd)
+        partial_p = Path(cmd[cmd.index("-fs") + 2])
+        partial_p.write_bytes(pcm_bytes)
+        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+    monkeypatch.setattr(media_mod, "run_cancellable_command", _fake_pcm_ffmpeg)
+    pcm_out = tmp_path / "mega.pcm"
+    media_mod.extract_audio_16k_wav(
+        tmp_path / "mega.mp4",
+        pcm_out,
+        sequential_video_read=True,
+        duration_s=172502.64,
+        audio_duration_s=172502.64,
+    )
+    assert "-f" in seen_pcm_cmd and seen_pcm_cmd[seen_pcm_cmd.index("-f") + 1] == "s16le"
+    assert seen_pcm_cmd[seen_pcm_cmd.index("-fs") + 1] == str(lim_48h)
+    assert media_mod.is_valid_16k_wav(pcm_out, max_bytes=lim_48h) is True
+    assert media_mod.get_wav_duration(pcm_out) == pytest.approx(1.0)
+
+    # When free disk space (5.50 GiB) is above estimated PCM (5.14 GiB) but below dynamic 6.49 GiB cap,
+    # `-fs` is clamped to `free - 256 MiB` (5.25 GiB) so runaway PTS cannot fill the disk.
+    tight_free = int(5.50 * (1 << 30))
+    expected_clamped_fs = tight_free - media_mod.RAW_PCM_DISK_MARGIN_BYTES
+    monkeypatch.setattr(
+        shutil,
+        "disk_usage",
+        lambda _p: shutil._ntuple_diskusage(100 * (1 << 30), 100 * (1 << 30) - tight_free, tight_free),
+    )
+    seen_tight_cmd: list[str] = []
+
+    def _fake_tight_pcm(cmd: list[str], **_kw: Any) -> subprocess.CompletedProcess[str]:
+        seen_tight_cmd.extend(cmd)
+        partial_p = Path(cmd[cmd.index("-fs") + 2])
+        partial_p.write_bytes(pcm_bytes)
+        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+    monkeypatch.setattr(media_mod, "run_cancellable_command", _fake_tight_pcm)
+    media_mod.extract_audio_16k_wav(
+        tmp_path / "mega_tight.mp4",
+        tmp_path / "mega_tight.pcm",
+        duration_s=172502.64,
+        audio_duration_s=172502.64,
+    )
+    assert int(seen_tight_cmd[seen_tight_cmd.index("-fs") + 1]) == expected_clamped_fs
+    assert expected_clamped_fs < lim_48h
+
+    # Odd-byte `.pcm` is rejected by validation.
+    odd_pcm = tmp_path / "odd.pcm"
+    odd_pcm.write_bytes(pcm_bytes[:-1])
+    assert media_mod.is_valid_16k_wav(odd_pcm) is False
+
+    # `load_wav_16k_float32` on `.pcm` matches `.wav` bit-for-bit (full & frame-sliced).
+    wav_ref = tmp_path / "ref.wav"
+    with wave.open(str(wav_ref), "wb") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(16000)
+        wf.writeframes(pcm_bytes)
+    np.testing.assert_array_equal(
+        media_mod.load_wav_16k_float32(pcm_out),
+        media_mod.load_wav_16k_float32(wav_ref),
+    )
+    np.testing.assert_array_equal(
+        media_mod.load_wav_16k_float32(pcm_out, start_frame=123, end_frame=4567),
+        media_mod.load_wav_16k_float32(wav_ref, start_frame=123, end_frame=4567),
+    )

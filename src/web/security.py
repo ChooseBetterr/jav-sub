@@ -143,21 +143,87 @@ def open_video_with_subtitle(video_path: Path, subtitle_path: Path | None) -> No
     subprocess.Popen(["xdg-open", str(vpath)], close_fds=True)
 
 
+def _normalize_windows_shell_path(target_path: Path | str) -> str:
+    """Normalize a Windows path for Shell APIs, stripping `\\\\?\\` / `\\\\?\\UNC\\` prefixes."""
+    raw = str(target_path or "").strip().replace("/", "\\")
+    if raw.upper().startswith("\\\\?\\UNC\\"):
+        raw = "\\\\" + raw[8:]
+    elif raw.startswith("\\\\?\\"):
+        raw = raw[4:]
+    if raw.startswith("\\\\"):
+        return os.path.normpath(raw)
+    return os.path.normpath(os.path.abspath(os.path.expanduser(raw)))
+
+
+def _win_select_in_explorer(file_path: str) -> bool:
+    """Highlight `file_path` in Explorer via Win32 `SHOpenFolderAndSelectItems`."""
+    try:
+        import ctypes
+
+        ole32 = ctypes.windll.ole32
+        shell32 = ctypes.windll.shell32
+        ole32.CoInitializeEx.argtypes = [ctypes.c_void_p, ctypes.c_uint]
+        ole32.CoInitializeEx.restype = ctypes.c_long
+        ole32.CoUninitialize.argtypes = []
+        ole32.CoUninitialize.restype = None
+        shell32.ILCreateFromPathW.argtypes = [ctypes.c_wchar_p]
+        shell32.ILCreateFromPathW.restype = ctypes.c_void_p
+        shell32.ILFree.argtypes = [ctypes.c_void_p]
+        shell32.ILFree.restype = None
+        shell32.SHOpenFolderAndSelectItems.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_uint,
+            ctypes.c_void_p,
+            ctypes.c_uint,
+        ]
+        shell32.SHOpenFolderAndSelectItems.restype = ctypes.c_long
+
+        coinit_apartment = 0x2
+        hr_init = int(ole32.CoInitializeEx(None, coinit_apartment))
+        need_uninit = hr_init in (0, 1)  # S_OK / S_FALSE
+        pidl = None
+        try:
+            pidl = shell32.ILCreateFromPathW(file_path)
+            if not pidl:
+                return False
+            hr = int(shell32.SHOpenFolderAndSelectItems(pidl, 0, None, 0))
+            return hr == 0
+        finally:
+            if pidl:
+                shell32.ILFree(pidl)
+            if need_uninit:
+                ole32.CoUninitialize()
+    except Exception:
+        return False
+
+
+def _open_windows_dir(dir_path: Path) -> None:
+    if not dir_path.is_dir():
+        raise FileNotFoundError(f"目录不存在或无法访问：{dir_path}")
+    try:
+        os.startfile(str(dir_path))  # type: ignore[attr-defined]
+    except OSError as exc:
+        raise OSError(f"无法打开目标目录，请检查网络共享或目录权限：{dir_path}") from exc
+
+
 def reveal_in_folder(target_path: Path) -> None:
-    resolved = Path(target_path).resolve()
     if os.name == "nt":
-        if resolved.is_file():
-            subprocess.Popen(["explorer.exe", f"/select,{resolved}"], close_fds=True)
-        elif resolved.is_dir():
-            subprocess.Popen(["explorer.exe", str(resolved)], close_fds=True)
-        else:
-            parent = resolved.parent
-            if parent.is_dir():
-                subprocess.Popen(["explorer.exe", str(parent)], close_fds=True)
-            else:
-                raise FileNotFoundError(f"目录不存在：{resolved}")
+        clean_str = _normalize_windows_shell_path(target_path)
+        clean = Path(clean_str)
+        if clean.is_file():
+            if _win_select_in_explorer(clean_str):
+                return
+            _open_windows_dir(clean.parent)
+            return
+        if clean.is_dir():
+            _open_windows_dir(clean)
+            return
+        _open_windows_dir(clean.parent)
         return
+    resolved = Path(target_path).expanduser().resolve()
     folder = resolved if resolved.is_dir() else resolved.parent
+    if not folder.is_dir():
+        raise FileNotFoundError(f"目录不存在：{resolved}")
     subprocess.Popen(["xdg-open", str(folder)], close_fds=True)
 
 

@@ -1981,3 +1981,36 @@ def test_chunking_rms_envelope_rejects_truncated_and_overflow_wav(tmp_path: Path
     with pytest.raises(AppError) as exc_ffff:
         compute_wav_rms_envelope(wav_ffff)
     assert exc_ffff.value.code == "AUDIO_CORRUPT"
+
+    # Headerless `.pcm` produces identical RMS & chunk specs as `.wav`, and rejects odd-byte truncation.
+    from asr.chunking import plan_seam_window_spec
+
+    tone = (np.sin(np.linspace(0, 400 * math.pi, 16000 * 4)) * 8000).astype("<i2")
+    wav_4s = tmp_path / "four.wav"
+    pcm_4s = tmp_path / "four.pcm"
+    with wave.open(str(wav_4s), "wb") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(16000)
+        wf.writeframes(tone.tobytes())
+    pcm_4s.write_bytes(tone.tobytes())
+
+    rms_w, fs_w, dur_w = compute_wav_rms_envelope(wav_4s)
+    rms_p, fs_p, dur_p = compute_wav_rms_envelope(pcm_4s)
+    np.testing.assert_allclose(rms_p, rms_w)
+    assert fs_p == fs_w and dur_p == pytest.approx(dur_w)
+
+    specs_w = plan_wav_chunk_specs(wav_4s, [(0.0, 2.0), (2.0, 4.0)], cut_kinds=["hard", "end"])
+    specs_p = plan_wav_chunk_specs(pcm_4s, [(0.0, 2.0), (2.0, 4.0)], cut_kinds=["hard", "end"])
+    assert [s.pcm_sha256 for s in specs_p] == [s.pcm_sha256 for s in specs_w]
+    seam_w = plan_seam_window_spec(specs_w[0], specs_w[1], tmp_path / "sw.wav", left_tail_s=1.0, right_head_s=1.0)
+    seam_p = plan_seam_window_spec(specs_p[0], specs_p[1], tmp_path / "sp.wav", left_tail_s=1.0, right_head_s=1.0)
+    assert seam_w is not None and seam_p is not None
+    assert seam_p["pcm_sha256"] == seam_w["pcm_sha256"]
+    assert seam_p["ephemeral_wav"] is False
+
+    odd_pcm = tmp_path / "odd.pcm"
+    odd_pcm.write_bytes(tone.tobytes()[:-1])
+    with pytest.raises(AppError) as exc_odd_pcm:
+        compute_wav_rms_envelope(odd_pcm)
+    assert exc_odd_pcm.value.code == "AUDIO_CORRUPT"

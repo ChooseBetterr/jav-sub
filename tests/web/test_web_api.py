@@ -1221,3 +1221,104 @@ def test_web_api_model_requirements_reports_amd_vulkan_backend(
         asyncio.run(_scenario())
     finally:
         app.state.runtime.shutdown()
+
+
+def test_reveal_in_folder_windows_shell_api_unc_normalization_and_parent_fallback(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    import os
+
+    from web import security as sec_mod
+
+    # 1. UNC and extended-length prefix normalization.
+    if os.name == "nt":
+        assert (
+            sec_mod._normalize_windows_shell_path(r"\\?\UNC\nas-box\media\my folder\sample-a.srt")
+            == r"\\nas-box\media\my folder\sample-a.srt"
+        )
+        assert (
+            sec_mod._normalize_windows_shell_path(r"\\?\D:\videos\sample-a.srt")
+            == r"D:\videos\sample-a.srt"
+        )
+        assert (
+            sec_mod._normalize_windows_shell_path(r"\\nas-box\share\a b\sample-a.srt")
+            == r"\\nas-box\share\a b\sample-a.srt"
+        )
+
+        # 2. File reveal: uses native Win32 SHOpenFolderAndSelectItems first without calling startfile.
+        srt = tmp_path / "dir with space, comma" / "sample-a.srt"
+        srt.parent.mkdir(parents=True)
+        srt.write_text("1\n00:00:00,000 --> 00:00:01,000\nhello\n", encoding="utf-8")
+
+        selected_calls: list[str] = []
+        started_dirs: list[str] = []
+        monkeypatch.setattr(sec_mod, "_win_select_in_explorer", lambda p: selected_calls.append(p) or True)
+        monkeypatch.setattr(os, "startfile", lambda p: started_dirs.append(str(p)))
+
+        sec_mod.reveal_in_folder(srt)
+        assert selected_calls == [str(srt)]
+        assert started_dirs == []
+
+        # 3. When Shell API returns False, falls back to os.startfile(parent) cleanly.
+        selected_calls.clear()
+        monkeypatch.setattr(sec_mod, "_win_select_in_explorer", lambda p: selected_calls.append(p) or False)
+        sec_mod.reveal_in_folder(srt)
+        assert selected_calls == [str(srt)]
+        assert started_dirs == [str(srt.parent)]
+
+        # 4. Directory reveal calls os.startfile directly.
+        started_dirs.clear()
+        sec_mod.reveal_in_folder(srt.parent)
+        assert started_dirs == [str(srt.parent)]
+
+        # 5. Inaccessible parent raises clear OSError and `/api/open-folder` surfaces HTTP 400 (not 500).
+        def _fail_startfile(_p: str) -> None:
+            raise OSError("network path not found")
+
+        monkeypatch.setattr(os, "startfile", _fail_startfile)
+        with pytest.raises(OSError, match="无法打开目标目录"):
+            sec_mod.reveal_in_folder(srt)
+
+    # Verify `/api/open-folder` executes `Path.exists()` off the event-loop thread and maps OSError to HTTP 400.
+    import threading
+
+    from core.store import NewJobRequest
+    import web.app as app_mod
+
+    ws = WorkspacePaths(tmp_path / "open_folder_ws")
+    ws.ensure_runtime_dirs()
+    app = create_app(paths=ws, start_background_probes=False)
+    app.state.runtime._closed = True
+    vid = tmp_path / "sample-nas.mp4"
+    vid.write_bytes(b"v")
+    ids, _, _ = app.state.runtime.store.submit_batch(
+        [NewJobRequest(video_path=vid, output_dir="", mode="zh", target_lang="简体中文", backend="llamacpp")]
+    )
+    exists_threads: list[int] = []
+    orig_exists = Path.exists
+
+    def _tracked_exists(self: Path) -> bool:
+        if self.name == "sample-nas.srt":
+            exists_threads.append(threading.get_ident())
+        return orig_exists(self)
+
+    monkeypatch.setattr(Path, "exists", _tracked_exists)
+    monkeypatch.setattr(
+        app_mod,
+        "reveal_in_folder",
+        lambda _p: (_ for _ in ()).throw(OSError("无法打开目标目录，请检查网络共享或目录权限")),
+    )
+
+    async def _scenario() -> None:
+        loop_tid = threading.get_ident()
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://127.0.0.1:2233") as client:
+            resp = await client.post("/api/open-folder", json={"job_id": ids[0]})
+            assert resp.status_code == 400
+            assert "无法打开目标目录" in resp.json()["detail"]
+        assert exists_threads and all(tid != loop_tid for tid in exists_threads)
+
+    try:
+        asyncio.run(_scenario())
+    finally:
+        app.state.runtime.shutdown()

@@ -3148,4 +3148,35 @@ def test_runner_sequential_audio_progress_and_unexpected_traceback_logging(
     log_text = run_log.read_text(encoding="utf-8")
     assert "Traceback (most recent call last):" in log_text
     assert "ValueError: synthetic unexpected boom" in log_text
+
+    # 3. Ultra-long media (>= 3.5 GiB theoretical PCM, e.g., 47.9h) automatically targets `.pcm` instead of `.wav`.
+    vid_48h = tmp_path / "sample-48h.mp4"
+    vid_48h.write_bytes(b"fake-48h-mp4")
+    aud_48h = AudioStreamInfo(stream_index=1, audio_ordinal=0, language="jpn", duration_s=172502.64)
+    seen_48h_paths: list[Path] = []
+    monkeypatch.setattr(
+        runner_mod,
+        "probe_media_info",
+        lambda *_a, **_kw: MediaProbeInfo(
+            duration_s=172502.64,
+            audio_streams=(aud_48h,),
+            selected_audio=aud_48h,
+            format_name="mov,mp4,m4a,3gp,3g2,mj2",
+            has_video_stream=True,
+        ),
+    )
+
+    def _fake_extract_pcm(_v: Path, out_audio: Path, **_kw: Any) -> Path:
+        seen_48h_paths.append(out_audio)
+        out_audio.parent.mkdir(parents=True, exist_ok=True)
+        out_audio.write_bytes(np.zeros(16000 * 3, dtype="<i2").tobytes())
+        return out_audio
+
+    monkeypatch.setattr(runner_mod, "extract_audio_16k_wav", _fake_extract_pcm)
+    ids3, _, _ = store.submit_batch(
+        [NewJobRequest(video_path=vid_48h, output_dir="", mode="ja_only", target_lang="简体中文", backend="llamacpp")]
+    )
+    res_48h = runner.execute_job(ids3[0])
+    assert res_48h is not None and res_48h.status == "done"
+    assert len(seen_48h_paths) == 1 and seen_48h_paths[0].suffix == ".pcm"
     store.close()
