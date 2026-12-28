@@ -1159,8 +1159,6 @@ class WebRuntime:
                     categories=categories,
                     model_item_ids=model_item_ids,
                 )
-                if "llm_cache" in categories:
-                    self.runner.translator.ceiling_store.clear()
         except Exception as exc:
             logger.warning("Storage cleanup failed: %s", exc)
             result = {

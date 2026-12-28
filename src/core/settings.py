@@ -144,17 +144,9 @@ SETTINGS_SPECS: tuple[SettingSpec, ...] = (
         ui_writable=True,
     ),
     SettingSpec("LLM_MODEL_NAME", "text", "deepseek/deepseek-v4.1-flash-1214", ui_writable=True),
-    SettingSpec("LLM_TEMPERATURE", "float", "0.6", minimum=0.0, maximum=2.0),
-    SettingSpec(
-        "LLM_STRUCTURED_OUTPUT",
-        "choice",
-        "auto",
-        choices=("auto", "json_schema", "json_object"),
-    ),
     SettingSpec("TRANSLATION_BATCH_SIZE", "int", "200", minimum=8, maximum=400),
     SettingSpec("TRANSLATION_BATCH_MAX_SOURCE_CHARS", "int", "6000", minimum=400, maximum=30000),
     SettingSpec("TRANSLATION_MAX_WORKERS", "int", "4", minimum=1, maximum=64, ui_writable=True),
-    SettingSpec("TRANSLATION_MAX_TOKENS", "int", "65536", minimum=512, maximum=262144),
     SettingSpec("TARGET_LANG", "text", "简体中文", ui_writable=True),
     SettingSpec(
         "TRANSLATION_STYLE",

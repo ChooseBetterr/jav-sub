@@ -1185,7 +1185,7 @@ def _build_category_plans(
         paths.llm_cache_dir, workspace_root=paths.root
     )
     if llm_safe:
-        for legacy_name in ("max_output_tokens.json", "translation_max_tokens.json"):
+        for legacy_name in ("max_output_tokens.json", "translation_max_tokens.json", "max_tokens.json"):
             cand = paths.llm_cache_dir / legacy_name
             if _is_ceiling_json_file(cand):
                 legacy_extra_files.append((cand, paths.llm_cache_dir))
@@ -1244,12 +1244,8 @@ def _build_category_plans(
 
     # 5. llm_cache
     llm_rules: list[_ScopedRule] = []
-    llm_extra_files: list[tuple[Path, Path]] = []
     if llm_safe:
         llm_rules.append(_ScopedRule(paths.llm_cache_dir, paths.llm_cache_dir, "llm_cache"))
-        ceiling_file = paths.llm_cache_dir / "max_tokens.json"
-        if _is_ceiling_json_file(ceiling_file):
-            llm_extra_files.append((ceiling_file, paths.llm_cache_dir))
 
     # 6. failed_and_leftovers
     failed_rules: list[_ScopedRule] = []
@@ -1283,7 +1279,7 @@ def _build_category_plans(
         "temp_and_uv": _CategoryPlan(rules=tuple(temp_rules)),
         "old_logs": _CategoryPlan(rules=tuple(log_rules)),
         "asr_cache": _CategoryPlan(rules=asr_rules, extra_files=tuple(asr_db_files)),
-        "llm_cache": _CategoryPlan(rules=tuple(llm_rules), extra_files=tuple(llm_extra_files)),
+        "llm_cache": _CategoryPlan(rules=tuple(llm_rules)),
         "failed_and_leftovers": _CategoryPlan(rules=tuple(failed_rules)),
         "outputs": _CategoryPlan(rules=tuple(output_rules)),
     }

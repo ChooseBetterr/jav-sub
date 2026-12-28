@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 import wave
 from pathlib import Path
 from typing import Any
@@ -19,9 +20,9 @@ from llm.cache import build_film_cache_key
 from llm.prompt import (
     LOCAL_BATCH_DELIMITER,
     NO_KANA_PLAIN_GBNF,
+    FormatRetryError,
     SourceContext,
     build_batch_messages,
-    build_bounded_schema,
     build_local_delimiter_messages,
     build_local_single_messages,
     check_cue_issues,
@@ -49,19 +50,49 @@ def test_prompt_v41_focus_schema_and_response_parser() -> None:
     assert "semantic_units" in msgs[1]["content"]
     assert '"role":"context_only"' in msgs[1]["content"]
 
-    schema = build_bounded_schema([1, 2])
-    items_schema = schema["properties"]["translations"]
-    assert items_schema["items"]["properties"]["id"]["enum"] == [1, 2]
-    assert "minItems" not in items_schema and "maxItems" not in items_schema
-    assert "maxLength" not in items_schema["items"]["properties"]["text"]
-    assert "pattern" not in items_schema["items"]["properties"]["text"]
-
     parsed = parse_translation_json(
         '<think>reasoning...</think>{"translations":[{"id":1,"text":"“男：今天放晴真好呢”"},{"id":2,"text":"肉棒好舒服"}]}',
         [1, 2],
     )
     assert parsed[1] == "今天放晴真好呢"
     assert parsed[2] == "肉棒好舒服"
+
+    # Without response_format, models may wrap JSON in prose or fenced blocks.
+    parsed_prose_fence = parse_translation_json(
+        '以下是翻译结果：\n```json\n{"translations":[{"id":1,"text":"今天放晴了"}]}\n```\n已完成。',
+        [1],
+    )
+    assert parsed_prose_fence == {1: "今天放晴了"}
+
+    parsed_prose_inline = parse_translation_json(
+        '说明 {保留原意}：{"translations":[{"id":1,"text":"今天放晴了"},{"id":2,"text":"好舒服"}]}（共2条）',
+        [1, 2],
+    )
+    assert parsed_prose_inline == {1: "今天放晴了", 2: "好舒服"}
+
+    with pytest.raises(FormatRetryError):
+        parse_translation_json('{"translations":[{"id":99,"text":"越界"}]}', [1, 2])
+    with pytest.raises(FormatRetryError):
+        parse_translation_json('{"translations":[{"id":1,"text":"a"},{"id":1,"text":"b"}]}', [1, 2])
+    with pytest.raises(FormatRetryError):
+        parse_translation_json("not valid json at all", [1])
+    # Multiple candidate JSON objects (e.g. example + real output) must trigger retry, not silently pick first.
+    with pytest.raises(FormatRetryError, match="多个 JSON 译文候选"):
+        parse_translation_json(
+            '格式示例：{"translations":[{"id":1,"text":"示例"}]}\n\n'
+            '```json\n{"translations":[{"id":1,"text":"真实译文"}]}\n```',
+            [1],
+        )
+    # Non-string text values or non-object entries must be rejected instead of coerced via str().
+    for bad_payload in (
+        '{"translations":[{"id":1,"text":false}]}',
+        '{"translations":[{"id":1,"text":123}]}',
+        '{"translations":[{"id":1,"text":["a"]}]}',
+        '{"translations":[{"id":1,"text":{"a":1}}]}',
+        '{"translations":["oops"]}',
+    ):
+        with pytest.raises(FormatRetryError):
+            parse_translation_json(bad_payload, [1])
 
     glossary = parse_glossary("ちんぽ-肉棒")
     assert check_cue_issues("ちんぽ", "阴茎", target_lang="简体中文", glossary_entries=glossary) == ["glossary"]
@@ -151,11 +182,16 @@ def test_translator_narrows_truncated_batches_and_repairs_kana(
         }
     )
 
+    def _extract_req_ids(messages: list[dict[str, str]]) -> list[int]:
+        m = re.search(r"requested_ids\s*=\s*(\[[^\]]*\])", messages[1]["content"])
+        assert m is not None
+        return [int(x) for x in json.loads(m.group(1))]
+
     cues = [{"id": i, "text": f"台詞テスト{i}です。"} for i in range(4)]
     calls: list[list[int]] = []
 
-    def _fake_openai(messages: list[dict[str, str]], *, schema: dict[str, Any], **_kw: Any) -> str:
-        ids = schema["properties"]["translations"]["items"]["properties"]["id"]["enum"]
+    def _fake_openai(messages: list[dict[str, str]], **_kw: Any) -> str:
+        ids = _extract_req_ids(messages)
         calls.append(list(ids))
         if len(ids) > 2:
             raise translator_mod.ResponseTruncatedError("truncated")
@@ -172,7 +208,8 @@ def test_translator_narrows_truncated_batches_and_repairs_kana(
     translator = SubtitleTranslator(ws, gpu=translator_mod.GpuCoordinator())
     out = translator.translate_cues(cues, snap)
     assert out == ["测试台词 0", "测试台词 1", "测试台词 2", "测试台词 3"]
-    assert calls[0] == [0, 1, 2, 3]
+    # Truncated multi-cue batch bisects immediately without repeating the same batch.
+    assert calls[:3] == [[0, 1, 2, 3], [0, 1], [2, 3]]
 
     # HTTPStatusError (e.g., 401 auth failure) must propagate immediately without bisecting into TRANSLATION_FAILED.
     import httpx
@@ -195,8 +232,8 @@ def test_translator_narrows_truncated_batches_and_repairs_kana(
     assert classify_job_error(exc_401.value)[0] == "API_AUTH_ERROR"
 
     # Stage 1 repair TRANSLATION_FAILED on 1 suspect cue must soft-skip to Stage 2 instead of aborting.
-    def _stage1_fails_stage2_recovers(messages: list[dict[str, str]], *, schema: dict[str, Any], **_kw: Any) -> str:
-        ids = schema["properties"]["translations"]["items"]["properties"]["id"]["enum"]
+    def _stage1_fails_stage2_recovers(messages: list[dict[str, str]], **_kw: Any) -> str:
+        ids = _extract_req_ids(messages)
         user_msg = messages[1]["content"]
         if "严禁输出任何日文" in user_msg:
             return json.dumps({"translations": [{"id": i, "text": "修复成功"} for i in ids]}, ensure_ascii=False)
@@ -212,44 +249,21 @@ def test_translator_narrows_truncated_batches_and_repairs_kana(
     repaired_out = translator.translate_cues(repair_cues, snap)
     assert repaired_out == ["修复成功", "正常译文"]
 
-    # API token budget starts at 8192 and doubles up to 32768 on single-cue truncation;
-    # multi-cue batch doubles once (8192 -> 16384) unless ceiling_store already caps at <= 8192.
-    single_budgets: list[int] = []
+    # Single-cue truncation shrinks context across retries until bare cue succeeds on attempt 2.
+    single_has_prefix: list[bool] = []
 
-    def _single_escalates(_msgs: Any, *, schema: dict[str, Any], token_budget: int, **_kw: Any) -> str:
-        ids = schema["properties"]["translations"]["items"]["properties"]["id"]["enum"]
-        single_budgets.append(token_budget)
-        if token_budget < 32768:
+    def _single_shrinks_context(messages: list[dict[str, str]], **_kw: Any) -> str:
+        ids = _extract_req_ids(messages)
+        has_prefix = "【全片字幕 JSON】" in messages[1]["content"]
+        single_has_prefix.append(has_prefix)
+        if has_prefix:
             raise translator_mod.ResponseTruncatedError("truncated")
-        return json.dumps({"translations": [{"id": ids[0], "text": "单句放宽成功"}]}, ensure_ascii=False)
+        return json.dumps({"translations": [{"id": ids[0], "text": "单句缩减上下文成功"}]}, ensure_ascii=False)
 
-    monkeypatch.setattr(translator_mod, "call_openai_chat", _single_escalates)
+    monkeypatch.setattr(translator_mod, "call_openai_chat", _single_shrinks_context)
     out_single = translator.translate_cues([{"id": 0, "text": "単文テスト"}], snap)
-    assert out_single == ["单句放宽成功"]
-    assert single_budgets == [8192, 16384, 32768]
-
-    # When ceiling_store caps the endpoint at 8192, a truncated multi-cue batch bisects immediately
-    # without sending a redundant 16384 retry that would clamp back to 8192.
-    from core.settings import normalize_base_url
-
-    translator.ceiling_store.record_ceiling(
-        normalize_base_url(snap.raw("OPENAI_COMPATIBILITY_BASE_URL")),
-        snap.raw("LLM_MODEL_NAME"),
-        8192,
-    )
-    clamped_calls: list[tuple[list[int], int]] = []
-
-    def _clamped_batch(_msgs: Any, *, schema: dict[str, Any], token_budget: int, **_kw: Any) -> str:
-        ids = list(schema["properties"]["translations"]["items"]["properties"]["id"]["enum"])
-        clamped_calls.append((ids, token_budget))
-        if len(ids) > 1:
-            raise translator_mod.ResponseTruncatedError("truncated")
-        return json.dumps({"translations": [{"id": ids[0], "text": f"译{ids[0]}"}]}, ensure_ascii=False)
-
-    monkeypatch.setattr(translator_mod, "call_openai_chat", _clamped_batch)
-    out_clamped = translator.translate_cues([{"id": 0, "text": "甲"}, {"id": 1, "text": "乙"}], snap)
-    assert out_clamped == ["译0", "译1"]
-    assert clamped_calls == [([0, 1], 8192), ([0], 8192), ([1], 8192)]
+    assert out_single == ["单句缩减上下文成功"]
+    assert single_has_prefix == [True, True, False]
 
 
 def test_openai_chat_transport_endpoints_payload_and_errors(
@@ -280,11 +294,11 @@ def test_openai_chat_transport_endpoints_payload_and_errors(
         == "https://proxy.example/v1/chat/completions"
     )
 
-    with pytest.raises(transport_mod.ResponseTruncatedError, match="API 输出达到 max_tokens 上限被截断"):
+    with pytest.raises(transport_mod.ResponseTruncatedError, match="API 输出达到长度上限被截断"):
         transport_mod._extract_chat_completion_text(
             {"choices": [{"finish_reason": "length", "message": {"content": "{}"}}]}
         )
-    with pytest.raises(transport_mod.ResponseTruncatedError, match="思考与输出总长度达到 max_tokens 上限被截断"):
+    with pytest.raises(transport_mod.ResponseTruncatedError, match="思考与输出总长度达到上限被截断"):
         transport_mod._extract_chat_completion_text(
             {
                 "choices": [
@@ -310,27 +324,46 @@ def test_openai_chat_transport_endpoints_payload_and_errors(
     with pytest.raises(AppError) as embedded_policy_exc:
         transport_mod._extract_chat_completion_text({"error": {"code": 400, "message": "blocked by content_policy"}})
     assert embedded_policy_exc.value.code == "CONTENT_POLICY_BLOCKED"
-    m_ds = transport_mod._MAX_TOKENS_REJECT_RE.search("valid range of max_tokens is [1, 8192]")
-    assert m_ds is not None and m_ds.group(1) == "8192"
+    with pytest.raises(AppError) as embedded_secret_exc:
+        transport_mod._extract_chat_completion_text(
+            {
+                "error": {
+                    "code": 401,
+                    "message": "Invalid key sk-proj-9999888877776666 / custom-embedded-secret",
+                }
+            },
+            extra_secrets=("custom-embedded-secret",),
+        )
+    assert "9999888877776666" not in embedded_secret_exc.value.user_message
+    assert "custom-embedded-secret" not in embedded_secret_exc.value.user_message
 
+    # Retired API parameter keys are silently pruned from existing config.json on reload.
     ws = WorkspacePaths(tmp_path / "chat_transport_ws")
     ws.ensure_runtime_dirs()
-    snap = SettingsManager(ws).save(
-        {
-            "TRANSLATION_BACKEND": "openai",
-            "API_KEY": "sk-test-key",
-            "OPENAI_COMPATIBILITY_BASE_URL": "https://openrouter.ai/api/v1",
-            "LLM_MODEL_NAME": "gpt-4.1-mini",
-        }
+    ws.config_file.write_text(
+        json.dumps(
+            {
+                "TRANSLATION_BACKEND": "openai",
+                "API_KEY": "sk-test-key",
+                "OPENAI_COMPATIBILITY_BASE_URL": "https://api.openai.com/v1",
+                "LLM_MODEL_NAME": "gpt-6-luna",
+                "LLM_TEMPERATURE": "0.6",
+                "TRANSLATION_MAX_TOKENS": "32768",
+                "LLM_STRUCTURED_OUTPUT": "json_object",
+            }
+        ),
+        encoding="utf-8",
     )
-    store = transport_mod.MaxTokensCeilingStore(ws.llm_cache_dir / "max_tokens.json")
+    snap = SettingsManager(ws).current()
+    pruned_disk = json.loads(ws.config_file.read_text(encoding="utf-8"))
+    for retired in ("LLM_TEMPERATURE", "TRANSLATION_MAX_TOKENS", "LLM_STRUCTURED_OUTPUT"):
+        assert retired not in pruned_disk
+
     seen_reqs: list[tuple[str, dict[str, Any]]] = []
 
     def _handler(req: httpx.Request) -> httpx.Response:
         body = json.loads(req.content.decode("utf-8"))
         seen_reqs.append((str(req.url), body))
-        if body["max_tokens"] > 4096:
-            return httpx.Response(400, text="max_tokens must be at most 4096")
         return httpx.Response(
             200,
             json={
@@ -350,21 +383,122 @@ def test_openai_chat_transport_endpoints_payload_and_errors(
     )
     out = transport_mod.call_openai_chat(
         [{"role": "system", "content": "sys"}, {"role": "user", "content": "usr"}],
-        schema={"type": "object", "properties": {}},
-        token_budget=8192,
         snapshot=snap,
-        ceiling_store=store,
     )
     assert out == '{"translations":[{"id":0,"text":"你好"}]}'
-    assert len(seen_reqs) == 2
+    assert len(seen_reqs) == 1
     url, first_body = seen_reqs[0]
-    assert url == "https://openrouter.ai/api/v1/chat/completions"
-    assert first_body["response_format"]["type"] == "json_schema"
-    assert first_body["max_tokens"] == 8192
-    assert seen_reqs[1][1]["max_tokens"] == 4096
-    for forbidden_key in ("reasoning", "reasoning_effort", "thinking", "max_output_tokens"):
-        assert forbidden_key not in first_body
-    assert store.clamp("https://openrouter.ai/api/v1", "gpt-4.1-mini", 8192) == 4096
+    assert url == "https://api.openai.com/v1/chat/completions"
+    assert set(first_body.keys()) == {"model", "messages"}
+    assert first_body["model"] == "gpt-6-luna"
+
+    # classify_job_error surfaces upstream JSON error.message / redacted plain text instead of MDN URL.
+    from core.errors import classify_job_error
+
+    req_400 = httpx.Request("POST", "https://api.openai.com/v1/chat/completions")
+    resp_json_400 = httpx.Response(
+        400,
+        request=req_400,
+        json={"error": {"message": "Unsupported model configuration for gpt-6-luna", "type": "invalid_request_error"}},
+    )
+    err_json_400 = httpx.HTTPStatusError(
+        "Client error '400 Bad Request' for url 'https://api.openai.com/v1/chat/completions' "
+        "For more information check: https://developer.mozilla.org/en-US/docs/Web/HTTP/Status/400",
+        request=req_400,
+        response=resp_json_400,
+    )
+    code_400, msg_400 = classify_job_error(err_json_400)
+    assert code_400 == "API_HTTP_ERROR"
+    assert "Unsupported model configuration for gpt-6-luna" in msg_400
+    assert "developer.mozilla.org" not in msg_400
+
+    resp_cred_400 = httpx.Response(
+        400,
+        request=httpx.Request(
+            "POST",
+            "https://api.openai.com/v1/chat/completions",
+            headers={"Authorization": "Bearer custom-secret-token-99"},
+        ),
+        text=(
+            "upstream via http://alice:secret123@proxy.local:8080/v1?api_key=qsec456 "
+            "rejected Bearer bear789 / sk-proj-1234567890abcdef / custom-secret-token-99"
+        ),
+    )
+    _, msg_cred = classify_job_error(
+        httpx.HTTPStatusError("400", request=resp_cred_400.request, response=resp_cred_400)
+    )
+    for leaked in ("secret123", "qsec456", "bear789", "1234567890abcdef", "custom-secret-token-99"):
+        assert leaked not in msg_cred
+    assert "http://***@proxy.local:8080/v1?api_key=***" in msg_cred
+
+    # Unknown JSON bodies (e.g. echoed request payloads) or truncated/malformed JSON must not be dumped raw.
+    resp_echo_json = httpx.Response(
+        400,
+        request=req_400,
+        json={"echo": {"authorization": "Bearer leaked-echo-key", "body": {"messages": []}}},
+    )
+    _, msg_echo = classify_job_error(httpx.HTTPStatusError("400", request=req_400, response=resp_echo_json))
+    assert "leaked-echo-key" not in msg_echo
+    assert "400 Bad Request" in msg_echo
+
+    resp_broken_json = httpx.Response(
+        400,
+        request=req_400,
+        text='{"echo": "private subtitle cue text truncated...',
+    )
+    _, msg_broken_json = classify_job_error(
+        httpx.HTTPStatusError("400", request=req_400, response=resp_broken_json)
+    )
+    assert "private subtitle cue" not in msg_broken_json
+    assert "400 Bad Request" in msg_broken_json
+
+    resp_html_502 = httpx.Response(
+        502,
+        request=req_400,
+        text="<html><head><title>502 Bad Gateway</title></head><body>nginx</body></html>",
+    )
+    _, msg_html = classify_job_error(httpx.HTTPStatusError("502", request=req_400, response=resp_html_502))
+    assert "502 Bad Gateway" in msg_html
+    assert "<html>" not in msg_html
+
+    # fetch_available_models also surfaces upstream JSON error details, while redacting 401 bodies.
+    monkeypatch.setattr(
+        transport_mod,
+        "build_sync_http_client",
+        lambda *_a, **_kw: httpx.Client(
+            transport=httpx.MockTransport(
+                lambda r: httpx.Response(
+                    400,
+                    request=r,
+                    json={"error": {"message": "Invalid organization header"}},
+                )
+            )
+        ),
+    )
+    with pytest.raises(AppError) as fetch_err:
+        transport_mod.fetch_available_models(snap)
+    assert fetch_err.value.code == "MODELS_FETCH_FAILED"
+    assert "Invalid organization header" in fetch_err.value.user_message
+    assert "developer.mozilla.org" not in fetch_err.value.user_message
+
+    monkeypatch.setattr(
+        transport_mod,
+        "build_sync_http_client",
+        lambda *_a, **_kw: httpx.Client(
+            transport=httpx.MockTransport(
+                lambda r: httpx.Response(
+                    401,
+                    request=r,
+                    json={"error": {"message": "Incorrect API key provided: sk-test-key"}},
+                )
+            )
+        ),
+    )
+    with pytest.raises(AppError) as fetch_401:
+        transport_mod.fetch_available_models(snap)
+    assert fetch_401.value.code == "MODELS_FETCH_FAILED"
+    assert "sk-test-key" not in fetch_401.value.user_message
+    assert "鉴权失败" in fetch_401.value.user_message
 
 
 def test_vram_planner_adapts_slots_to_8gb_and_16gb_cards(

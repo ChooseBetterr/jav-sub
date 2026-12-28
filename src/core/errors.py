@@ -2,7 +2,111 @@
 
 from __future__ import annotations
 
+import re
+from typing import Any
+
 import httpx
+
+_CREDENTIAL_URL_RE = re.compile(r"(https?://)([^/\s:@]+:[^/\s@]+@)")
+_BEARER_TOKEN_RE = re.compile(r"(?i)\b(Bearer\s+)([^\s\"',;)}\]]+)")
+_QUERY_SECRET_RE = re.compile(
+    r"(?i)([?&](?:api[_-]?key|access[_-]?token|auth[_-]?token|token|key)=)([^&\s\"',;)}\]]+)"
+)
+_SK_KEY_RE = re.compile(r"\bsk-[A-Za-z0-9_-]{8,}\b")
+_HTTPX_MDN_SUFFIX_RE = re.compile(
+    r"\s*For more information check:\s*https?://developer\.mozilla\.org/\S+",
+    re.I,
+)
+
+
+def redact_url_credentials(text: str) -> str:
+    return _CREDENTIAL_URL_RE.sub(r"\1***@", str(text or ""))
+
+
+def redact_sensitive_text(text: str, *, extra_secrets: tuple[str, ...] = ()) -> str:
+    cleaned = redact_url_credentials(text)
+    for secret in extra_secrets:
+        tok = str(secret or "").strip()
+        if len(tok) >= 6:
+            cleaned = cleaned.replace(tok, "***")
+    cleaned = _BEARER_TOKEN_RE.sub(r"\1***", cleaned)
+    cleaned = _QUERY_SECRET_RE.sub(r"\1***", cleaned)
+    cleaned = _SK_KEY_RE.sub("sk-***", cleaned)
+    return cleaned
+
+
+def _extract_request_secrets(exc: httpx.HTTPStatusError) -> tuple[str, ...]:
+    req = getattr(exc, "request", None)
+    if req is None:
+        return ()
+    headers = getattr(req, "headers", None)
+    if headers is None:
+        return ()
+    secrets: list[str] = []
+    for hdr_name in ("authorization", "x-api-key", "api-key"):
+        val = str(headers.get(hdr_name) or "").strip()
+        if not val:
+            continue
+        if hdr_name == "authorization" and val.lower().startswith("bearer "):
+            tok = val[7:].strip()
+            if len(tok) >= 6:
+                secrets.append(tok)
+        elif len(val) >= 6:
+            secrets.append(val)
+    return tuple(secrets)
+
+
+def extract_http_error_detail(exc: httpx.HTTPStatusError, *, max_chars: int = 240) -> str:
+    """Extract a clean, credential-redacted provider error detail from an HTTPStatusError."""
+    resp = exc.response
+    detail = ""
+    if resp is not None:
+        parsed_json = False
+        data: Any = None
+        try:
+            data = resp.json()
+            parsed_json = True
+        except Exception:
+            data = None
+        if isinstance(data, dict):
+            err = data.get("error")
+            if isinstance(err, dict):
+                msg = err.get("message") or err.get("detail")
+                if isinstance(msg, str) and msg.strip():
+                    detail = msg
+            elif isinstance(err, str) and err.strip():
+                detail = err
+            if not detail:
+                for key in ("message", "detail"):
+                    val = data.get(key)
+                    if isinstance(val, str) and val.strip():
+                        detail = val
+                        break
+        if not detail and not parsed_json:
+            try:
+                content_type = str(resp.headers.get("content-type", "")).lower()
+            except Exception:
+                content_type = ""
+            if "json" not in content_type:
+                try:
+                    body_text = (resp.text or "").strip()
+                except Exception:
+                    body_text = ""
+                if body_text and not body_text.lstrip().startswith(("<", "{", "[")):
+                    detail = body_text
+        if not detail:
+            reason = (getattr(resp, "reason_phrase", "") or "").strip()
+            if reason:
+                detail = f"{resp.status_code} {reason}"
+    if not detail:
+        detail = _HTTPX_MDN_SUFFIX_RE.sub("", str(exc).strip())
+    cleaned = redact_sensitive_text(
+        re.sub(r"\s+", " ", detail).strip(),
+        extra_secrets=_extract_request_secrets(exc),
+    )
+    if not cleaned:
+        cleaned = type(exc).__name__
+    return cleaned[:max_chars]
 
 
 class JobCancelledError(Exception):
@@ -145,12 +249,13 @@ def classify_job_error(exc: BaseException) -> tuple[str, str]:
             )
         if status == 429:
             return ("API_RATE_LIMITED", "API 触发限流（HTTP 429），请调低并发请求数或稍后重试。")
-        return ("API_HTTP_ERROR", f"API 请求失败（HTTP {status}）：{raw[:200]}")
+        detail = extract_http_error_detail(exc, max_chars=240)
+        return ("API_HTTP_ERROR", f"API 请求失败（HTTP {status}）：{detail}")
 
     if isinstance(exc, (httpx.ConnectError, httpx.TimeoutException, httpx.NetworkError)):
         return (
             "NETWORK_ERROR",
-            f"网络连接超时或失败，请检查网络与代理设置：{raw[:200]}",
+            f"网络连接超时或失败，请检查网络与代理设置：{redact_sensitive_text(raw)[:200]}",
         )
 
     return ("PIPELINE_ERROR", raw[:320])

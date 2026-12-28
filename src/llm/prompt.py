@@ -403,47 +403,6 @@ def build_batch_messages(
     ]
 
 
-def build_bounded_schema(
-    requested_ids: list[int],
-) -> dict[str, Any]:
-    """Build an OpenAI Structured Outputs (`strict: true`) compatible translation schema."""
-    return {
-        "type": "object",
-        "additionalProperties": False,
-        "properties": {
-            "translations": {
-                "type": "array",
-                "items": {
-                    "type": "object",
-                    "additionalProperties": False,
-                    "properties": {
-                        "id": {
-                            "type": "integer",
-                            "enum": [int(i) for i in requested_ids],
-                        },
-                        "text": {"type": "string"},
-                    },
-                    "required": ["id", "text"],
-                },
-            },
-        },
-        "required": ["translations"],
-    }
-
-
-API_DEFAULT_RESPONSE_TOKEN_BUDGET = 8192
-API_MAX_RETRY_TOKEN_BUDGET = 32768
-
-
-def estimate_response_token_budget(
-    cues: list[dict[str, Any]],
-    requested_ids: list[int],
-) -> int:
-    """Return initial API `max_tokens` budget (8192 baseline; retries double up to 32768)."""
-    _ = (cues, requested_ids)
-    return API_DEFAULT_RESPONSE_TOKEN_BUDGET
-
-
 def map_hymt_target_lang(target_lang: str) -> tuple[str, bool]:
     """Map UI target language label to Hy-MT3 model-card name and template language flag."""
     raw = (target_lang or "").strip() or "简体中文"
@@ -749,6 +708,37 @@ def normalize_translated_line(raw: Any) -> str | None:
     return joined or None
 
 
+def _extract_json_payload(cleaned: str) -> Any:
+    direct = cleaned
+    if direct.startswith("```"):
+        direct = re.sub(r"^```(?:json)?\s*|\s*```$", "", direct, flags=re.I).strip()
+    try:
+        return json.loads(direct)
+    except json.JSONDecodeError as first_exc:
+        decoder = json.JSONDecoder()
+        candidates: list[dict[str, Any]] = []
+        fallback_obj: Any = None
+        pos = cleaned.find("{")
+        while pos != -1:
+            try:
+                obj, end = decoder.raw_decode(cleaned, pos)
+            except json.JSONDecodeError:
+                pos = cleaned.find("{", pos + 1)
+                continue
+            if isinstance(obj, dict) and isinstance(obj.get("translations"), list):
+                candidates.append(obj)
+            elif fallback_obj is None:
+                fallback_obj = obj
+            pos = cleaned.find("{", end)
+        if len(candidates) == 1:
+            return candidates[0]
+        if len(candidates) > 1:
+            raise FormatRetryError("翻译模型返回了多个 JSON 译文候选，无法确定结果") from first_exc
+        if fallback_obj is not None:
+            return fallback_obj
+        raise FormatRetryError(f"翻译模型返回的内容不是合法 JSON：{first_exc.msg}") from first_exc
+
+
 def parse_translation_json(
     raw_output: str,
     requested_ids: list[int],
@@ -758,15 +748,10 @@ def parse_translation_json(
     if close_idx != -1:
         cleaned = cleaned[close_idx + len("</think>") :]
     cleaned = cleaned.strip()
-    if cleaned.startswith("```"):
-        cleaned = re.sub(r"^```(?:json)?\s*|\s*```$", "", cleaned, flags=re.I).strip()
     if not cleaned:
         raise FormatRetryError("翻译模型返回了空内容")
 
-    try:
-        parsed = json.loads(cleaned)
-    except json.JSONDecodeError as exc:
-        raise FormatRetryError(f"翻译模型返回的内容不是合法 JSON：{exc.msg}") from exc
+    parsed = _extract_json_payload(cleaned)
 
     if not isinstance(parsed, dict) or not isinstance(parsed.get("translations"), list):
         raise FormatRetryError('翻译模型 JSON 缺少 {"translations": [...]} 结构')
@@ -775,7 +760,7 @@ def parse_translation_json(
     out: dict[int, str] = {}
     for item in parsed["translations"]:
         if not isinstance(item, dict):
-            continue
+            raise FormatRetryError(f"翻译模型返回了非对象的字幕条目：{type(item).__name__}")
         raw_id = item.get("id")
         if isinstance(raw_id, bool):
             idx = None
@@ -789,7 +774,10 @@ def parse_translation_json(
             raise FormatRetryError(f"翻译模型返回了越界或未知的字幕 ID：{raw_id!r}")
         if idx in out:
             raise FormatRetryError(f"翻译模型返回了重复的字幕 ID：{idx}")
-        norm = normalize_translated_line(item.get("text"))
+        raw_text = item.get("text")
+        if not isinstance(raw_text, str):
+            raise FormatRetryError(f"字幕 {idx} 的译文字段不是字符串：{type(raw_text).__name__}")
+        norm = normalize_translated_line(raw_text)
         if norm is not None:
             out[idx] = norm
     return out

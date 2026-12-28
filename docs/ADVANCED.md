@@ -58,7 +58,7 @@
 
 ## API 翻译
 
-API 翻译使用标准 OpenAI 兼容 Chat Completions 协议（`/chat/completions`），不发送思考/推理参数；字幕翻译场景推荐使用速度快、成本低的非思考模型。
+API 翻译使用标准 OpenAI 兼容 Chat Completions 协议（`/chat/completions`），请求仅发送协议必填字段 `model` 与 `messages`，温度、输出上限等其余参数均由服务商按模型默认策略处理，以兼容各类官方及第三方兼容端点。
 
 ### 常见服务配置
 
@@ -70,19 +70,9 @@ API 翻译使用标准 OpenAI 兼容 Chat Completions 协议（`/chat/completion
 
 切换服务商时，先填写 API Key 与 Base URL，再点击模型旁的 **获取** 重新选择模型并保存。Base URL 包含路径段（如 `/v1`、`/api/v3`、`/api/paas/v4`、`/v1beta/openai`）时直接追加 `/chat/completions`，仅填写域名时自动补全 `/v1/chat/completions`。
 
-### 结构化输出兼容
-
-默认使用严格 JSON Schema 输出（DeepSeek 官方地址自动切换为 `json_object`）。如第三方中转端点不支持严格 Schema，可在 `config/config.json` 中手动指定：
-
-```json
-{
-  "LLM_STRUCTURED_OUTPUT": "json_object"
-}
-```
-
 ### 翻译分批与复译
 
-API 翻译与本地翻译均按批处理，遇到空译文、原文回显、假名残留或术语漏用时会自动触发局部复译。API 默认每批 200 条（6000 字上限，结构化 JSON 输出）；本地翻译采用 Hy-MT3 官方分隔符小批协议（默认每批 12 条 / 1200 字上限，遇到超过 15 秒的静默场景切换自动断批），遇到分隔符数量不匹配或局部复译时自动退回官方原生单句上下文模板。
+API 翻译与本地翻译均按批处理，遇到空译文、原文回显、假名残留或术语漏用时会自动触发局部复译。API 默认每批 200 条（6000 字上限，JSON 批量输出，遇截断或格式异常自动拆批重试）；本地翻译采用 Hy-MT3 官方分隔符小批协议（默认每批 12 条 / 1200 字上限，遇到超过 15 秒的静默场景切换自动断批），遇到分隔符数量不匹配或局部复译时自动退回官方原生单句上下文模板。
 
 ## 本地翻译
 
